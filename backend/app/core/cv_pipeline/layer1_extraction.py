@@ -11,7 +11,16 @@ from io import BytesIO
 import fitz
 import pdfplumber
 import pytesseract
-from pdf2image import convert_from_bytes
+from pdf2image import convert_from_bytes, pdfinfo_from_bytes
+
+# A scanned CV is read one page at a time, and only its first OCR_MAX_PAGES pages. Turning the
+# whole PDF into page images at once kept every page in memory together (about 12 MB a page at
+# 200 dpi), so one long scanned portfolio could push a worker past its memory limit and get it
+# killed mid-import. A CV's content is on its first pages.
+OCR_MAX_PAGES = 10
+# pdf2image's own default, written out so the text read from a scan (and so the CV's hash,
+# which is computed from that text) stays exactly what it was before this limit was added.
+OCR_DPI = 200
 
 
 @dataclass
@@ -57,17 +66,28 @@ def _extract_with_pymupdf(pdf_bytes: bytes) -> tuple[str, int]:
 
 
 def _extract_with_ocr(pdf_bytes: bytes) -> tuple[str, int]:
-    """Extract text from a scanned PDF using Tesseract OCR. Returns (text, page_count)."""
-    images = convert_from_bytes(pdf_bytes)
+    """Extract text from a scanned PDF using Tesseract OCR. Returns (text, page_count).
+
+    Only one page image is in memory at a time, and only the first OCR_MAX_PAGES pages are
+    read. page_count is the document's real number of pages.
+    """
+    page_count = int(pdfinfo_from_bytes(pdf_bytes)["Pages"])
 
     text_parts = []
 
-    for index, image in enumerate(images, start=1):
-        page_text = pytesseract.image_to_string(image)
+    for index in range(1, min(page_count, OCR_MAX_PAGES) + 1):
+        images = convert_from_bytes(
+            pdf_bytes, dpi=OCR_DPI, first_page=index, last_page=index
+        )
+        for image in images:
+            try:
+                page_text = pytesseract.image_to_string(image)
+            finally:
+                image.close()
 
-        text_parts.append(f"\n\n----- PAGE {index} -----\n\n{page_text}")
+            text_parts.append(f"\n\n----- PAGE {index} -----\n\n{page_text}")
 
-    return "".join(text_parts), len(images)
+    return "".join(text_parts), page_count
 
 
 def extract_text_from_pdf(pdf_bytes: bytes) -> TextExtractionResult:
