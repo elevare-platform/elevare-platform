@@ -5,7 +5,7 @@ import logging
 
 import pytest
 
-from app.core.cv_pipeline.layer7_llm import LLMExtractionResult
+from app.core.cv_pipeline.layer7_llm import CVReadFailed, LLMExtractionResult
 from app.modules.ai.service import MockAIService
 
 from .anthropic_fakes import (
@@ -184,12 +184,9 @@ async def test_extract_cv_data_captures_real_token_usage():
 
 
 @pytest.mark.asyncio
-async def test_extract_cv_data_exception_path_has_zero_usage():
-    """The exception-fallback LLMExtractionResult() has no response to read
-    usage from — it must stay at the dataclass default (0), not crash."""
+async def test_no_reply_from_the_api_is_a_failed_read_not_an_empty_one():
+    """An empty result used to be saved as if the CV had been read."""
     service = anthropic_service(failing_client(RuntimeError("API down")))
 
-    result = await service.extract_cv_data({})
-
-    assert result.input_tokens == 0
-    assert result.output_tokens == 0
+    with pytest.raises(CVReadFailed):
+        await service.extract_cv_data({})

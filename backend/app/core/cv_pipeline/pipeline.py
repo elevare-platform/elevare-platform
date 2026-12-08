@@ -21,7 +21,7 @@ from app.core.cv_pipeline.layer4_deterministic import (
 )
 from app.core.cv_pipeline.layer5_taxonomy import match_taxonomy
 from app.core.cv_pipeline.layer6_nlp import extract_nlp
-from app.core.cv_pipeline.layer7_llm import LLMExtractionResult
+from app.core.cv_pipeline.layer7_llm import CVReadFailed, LLMExtractionResult
 from app.core.cv_pipeline.layer8_merger import merge_and_score
 from app.core.cv_pipeline.models import CVExtractionResult
 from app.modules.ai.service import AIService
@@ -168,12 +168,18 @@ async def run_extraction_pipeline(
             settings.anthropic_model_fast,
             settings.anthropic_model,
         )
-        llm_result = await ai_service.extract_cv_data(
-            already_extracted,
-            model=settings.anthropic_model,
-            full_text=text_result.text,
-        )
-        llm_attempts.append(llm_result)
+        try:
+            llm_result = await ai_service.extract_cv_data(
+                already_extracted,
+                model=settings.anthropic_model,
+                full_text=text_result.text,
+            )
+            llm_attempts.append(llm_result)
+        except CVReadFailed:
+            # The second opinion could not be had. What the first model read is
+            # real, if unsure, so keep it; if it read nothing, the read failed.
+            if not (llm_result.skills or llm_result.work_history):
+                raise
 
     # Layer 8 - merge and score
     return (

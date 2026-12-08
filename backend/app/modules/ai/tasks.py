@@ -12,6 +12,7 @@ from sqlalchemy.pool import NullPool
 import app.core.model_registry  # noqa: F401 — ensures all mappers are registered before any DB use
 from app.core.celery_app import celery
 from app.core.config import settings
+from app.core.cv_pipeline.layer7_llm import CV_READ_FAILED_MESSAGE, CVReadFailed
 from app.core.cv_pipeline.usability import UNREADABLE_REASON, parsed_data_is_usable
 from app.core.quality_signals import (
     CV_UNREADABLE_PARSE,
@@ -67,6 +68,17 @@ def _json_serialise(obj):
 
 
 CACHE_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+# Waits before each of the three retries when the model could not be reached. After the last
+# one the CV stays "failed" until it is read again (Rescore, or scripts/reread_failed_cvs.py).
+CV_READ_RETRY_SECONDS = (60, 300, 900)
+
+
+def _failed_parse_reason(submission) -> str:
+    """Why a candidate whose CV parse failed has no score: a CV that was never read (the model
+    could not be reached) can be tried again, so it is not called unreadable."""
+    if submission.error_message == CV_READ_FAILED_MESSAGE:
+        return SCORING_FAILED
+    return CV_UNREADABLE
 
 
 def _fit_score_needs_escalation(reasoning) -> bool:
@@ -231,7 +243,24 @@ def run_full_pipeline_task(
     R2 key (ingestion path — avoids passing large bytes through Redis).
     Exactly one of file or r2_key must be provided.
     """
-    asyncio.run(_run_pipeline_async(submission_id, cache_key, file=file, r2_key=r2_key))
+    try:
+        asyncio.run(
+            _run_pipeline_async(submission_id, cache_key, file=file, r2_key=r2_key)
+        )
+    except CVReadFailed as exc:
+        # An outage or a rate limit outlasts the default few-second backoff. The file is
+        # stored by now, so a waiting retry holds its key, not the file itself.
+        stored_key = exc.r2_key or r2_key
+        retry_kwargs = {
+            "submission_id": submission_id,
+            "cache_key": cache_key,
+            "file": None if stored_key else file,
+            "r2_key": stored_key,
+        }
+        delay = CV_READ_RETRY_SECONDS[
+            min(self.request.retries, len(CV_READ_RETRY_SECONDS) - 1)
+        ]
+        raise self.retry(args=(), kwargs=retry_kwargs, countdown=delay, exc=exc) from exc
 
 
 async def _run_pipeline_async(
@@ -351,6 +380,8 @@ async def _run_pipeline_async(
                     "deterministic_data": deterministic_data,
                     "llm_data": llm_data,
                     "flag_reasons": flag_reasons or None,
+                    # A retry that worked: the earlier attempt's error no longer applies.
+                    "error_message": None,
                 },
             )
 
@@ -459,6 +490,8 @@ async def _run_pipeline_async(
                     },
                 )
                 await db.commit()
+                if isinstance(e, CVReadFailed):
+                    e.r2_key = r2_key
             except Exception:
                 pass
             raise
@@ -656,7 +689,9 @@ async def _score_application_async(
                     "score_application: CV parse failed for application %s; not scoring",
                     application_id,
                 )
-                await _save_unscored(db, app_repo, application, CV_UNREADABLE)
+                await _save_unscored(
+                    db, app_repo, application, _failed_parse_reason(submission)
+                )
                 return
             if (
                 submission
@@ -977,7 +1012,10 @@ async def _score_talent_pool_profile_async(
                         # The CV could not be parsed at all: say so, rather than
                         # leaving a blank that looks like "not scored yet".
                         await _save_unscored(
-                            db, talent_pool_repo, talent_pool, CV_UNREADABLE
+                            db,
+                            talent_pool_repo,
+                            talent_pool,
+                            _failed_parse_reason(submission),
                         )
                     return
 
