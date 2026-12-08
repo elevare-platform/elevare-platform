@@ -1,7 +1,7 @@
 """An exhausted Anthropic balance is reported loudly, once, and changes nothing else.
 
-When the balance runs out every call fails and each caller handles it quietly: a CV is
-read as empty, a score is saved as unavailable. Nothing said why. The failure is now
+When the balance runs out every call fails and each caller handles it on its own: a CV
+read fails, a score is saved as unavailable. Nothing said why. The failure is now
 recognised and reported as one grouped Sentry error; what each caller does with the
 failure is unchanged."""
 
@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.core import provider_alerts
+from app.core.cv_pipeline.layer7_llm import CVReadFailed
 from app.core.provider_alerts import (
     AI_CREDIT_EXHAUSTED,
     REPORT_EVERY_SECONDS,
@@ -150,7 +151,7 @@ async def test_job_description_writing_still_raises_and_is_reported(reported):
 
 
 @pytest.mark.asyncio
-async def test_cv_extraction_still_returns_empty_and_is_reported(reported, monkeypatch):
+async def test_cv_extraction_fails_the_read_and_is_reported(reported, monkeypatch):
     async def out_of_credit(*args, **kwargs):
         raise OUT_OF_CREDIT
 
@@ -158,7 +159,7 @@ async def test_cv_extraction_still_returns_empty_and_is_reported(reported, monke
     service = AnthropicCVExtractionService.__new__(AnthropicCVExtractionService)
     service._client = SimpleNamespace()
 
-    result = await service.extract_cv_data({}, full_text="Some CV text")
+    with pytest.raises(CVReadFailed):
+        await service.extract_cv_data({}, full_text="Some CV text")
 
-    assert result.work_history == [] and result.skills == []
     assert reported.call_args.kwargs["where"] == "cv_extraction"

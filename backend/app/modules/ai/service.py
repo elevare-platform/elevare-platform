@@ -10,7 +10,7 @@ import numpy as np
 from openai import AsyncOpenAI
 
 from app.core.config import settings
-from app.core.cv_pipeline.layer7_llm import LLMExtractionResult
+from app.core.cv_pipeline.layer7_llm import CVReadFailed, LLMExtractionResult
 from app.core.provider_alerts import report_if_credit_exhausted
 
 from .schema import (
@@ -499,7 +499,8 @@ class AnthropicCVExtractionService(AIService):
 
         The reply is requested as a CVExtractionOutput (a JSON schema enforced by
         the API), so there is no hand parsing; a reply that cannot be used is
-        logged with its stop_reason and returns an empty extraction.
+        logged with its stop_reason and returns an empty extraction. When the
+        API gives no reply at all, CVReadFailed is raised.
         """
         from app.modules.ai.prompts.cv_extraction import (
             CV_EXTRACTION_SYSTEM_PROMPT,
@@ -535,11 +536,11 @@ class AnthropicCVExtractionService(AIService):
                 output_type=CVExtractionOutput,
             )
         except Exception as e:
-            # The API itself failed (network, authentication, rate limit): no
-            # reply, no tokens to record.
+            # The API itself failed (no credit, network, rate limit): the CV was
+            # not read. An empty result here was saved as if it had been.
             logger.error("LLM CV extraction failed: %s", e)
             report_if_credit_exhausted(e, where="cv_extraction")
-            return LLMExtractionResult()
+            raise CVReadFailed() from e
 
         if not result.ok:
             # A reply arrived but cannot be used (cut off, refused, wrong shape).

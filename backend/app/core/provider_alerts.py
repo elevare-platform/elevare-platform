@@ -1,7 +1,7 @@
 """Tell us loudly when the AI provider has run out of credit.
 
 When the Anthropic balance runs out every call fails, and each caller handles its own
-failure quietly (a CV is read as empty, a score is saved as unavailable), so nothing says
+failure (a CV read is marked failed, a score is saved as unavailable), so nothing says
 why until someone notices the numbers. This recognises that one cause and reports it once
 in a while, as an error, grouped as ONE Sentry issue that the default alert rule notices.
 It never changes what the caller does with the failure.
