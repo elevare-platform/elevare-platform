@@ -13,7 +13,12 @@ from datetime import UTC, datetime
 
 import httpx
 
-from app.modules.ingestion.adapters.base import MailAdapter, MailAttachment, MailMessage
+from app.modules.ingestion.adapters.base import (
+    MailAdapter,
+    MailAttachment,
+    MailLoginError,
+    MailMessage,
+)
 from app.modules.ingestion.attachment_filter import attachment_would_pass
 
 logger = logging.getLogger(__name__)
@@ -90,6 +95,12 @@ async def refresh_access_token(
                 "grant_type": "refresh_token",
             },
         )
+        if resp.status_code in (400, 401):
+            # Google's answer to a revoked or expired refresh token.
+            raise MailLoginError(
+                "Google no longer accepts the saved login. Reconnect the mailbox.",
+                permanent=True,
+            )
         resp.raise_for_status()
         return resp.json()
 

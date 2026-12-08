@@ -90,7 +90,7 @@ async def gmail_callback(
         user_id = uuid.UUID(state.split(":")[0])
     except (ValueError, IndexError):
         return RedirectResponse(
-            url=f"{settings.app_url}/employer/mail-ingestion?connected=error",
+            url=f"{settings.app_url}/admin/mail-ingestion?connected=error",
             status_code=302,
         )
 
@@ -102,13 +102,13 @@ async def gmail_callback(
         )
     except Exception:
         return RedirectResponse(
-            url=f"{settings.app_url}/employer/mail-ingestion?connected=error",
+            url=f"{settings.app_url}/admin/mail-ingestion?connected=error",
             status_code=302,
         )
 
     # Redirect back to the frontend — the page will reload integrations
     return RedirectResponse(
-        url=f"{settings.app_url}/employer/mail-ingestion?connected=success",
+        url=f"{settings.app_url}/admin/mail-ingestion?connected=success",
         status_code=302,
     )
 
@@ -124,7 +124,7 @@ async def zoho_callback(
         user_id = uuid.UUID(state.split(":")[0])
     except (ValueError, IndexError):
         return RedirectResponse(
-            url=f"{settings.app_url}/employer/mail-ingestion?connected=error",
+            url=f"{settings.app_url}/admin/mail-ingestion?connected=error",
             status_code=302,
         )
 
@@ -137,12 +137,12 @@ async def zoho_callback(
     except Exception:
         logger.exception("Zoho OAuth callback failed for user %s", user_id)
         return RedirectResponse(
-            url=f"{settings.app_url}/employer/mail-ingestion?connected=error",
+            url=f"{settings.app_url}/admin/mail-ingestion?connected=error",
             status_code=302,
         )
 
     return RedirectResponse(
-        url=f"{settings.app_url}/employer/mail-ingestion?connected=success",
+        url=f"{settings.app_url}/admin/mail-ingestion?connected=success",
         status_code=302,
     )
 
@@ -188,15 +188,14 @@ async def trigger_import(
     current_user: User = Depends(_require_admin),
     service: IngestionService = Depends(_get_service),
 ):
-    """Trigger a historical email import for a connected Gmail integration.
+    """Import every CV in a connected mailbox into the talent pool.
 
     Returns immediately with a run ID. Poll GET /runs/{run_id} for progress.
+    The body's fields are ignored (see TriggerImportRequest).
     """
     run = await service.trigger_historical_import(
         integration_id=integration_id,
         requesting_user_id=current_user.id,
-        query_filter=body.query_filter,
-        sourced_for_job_id=body.sourced_for_job_id,
     )
     return ImportRunResponse.model_validate(run)
 

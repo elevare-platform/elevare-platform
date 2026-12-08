@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.storage import StorageService
+from app.modules.ingestion.adapters.base import MailLoginError
 from app.modules.ingestion.adapters.gmail import GmailAdapter
 from app.modules.ingestion.adapters.gmail import build_auth_url as gmail_build_auth_url
 from app.modules.ingestion.adapters.gmail import (
@@ -44,6 +45,8 @@ from app.modules.ingestion.models import IngestionImportRun, MailIntegration
 from app.modules.ingestion.repository import IngestionRepository
 
 logger = logging.getLogger(__name__)
+
+_NO_SAVED_LOGIN = "There is no saved login for this mailbox. Reconnect the mailbox."
 
 
 def _get_fernet() -> Fernet:
@@ -338,9 +341,7 @@ class IngestionService:
         """
         if self._token_needs_refresh(integration):
             if not integration.encrypted_refresh_token:
-                raise ValueError(
-                    f"Integration {integration.id} has no refresh token — user must reconnect"
-                )
+                raise MailLoginError(_NO_SAVED_LOGIN, permanent=True)
             access_token = await self._refresh_token(integration)
         else:
             access_token = decrypt_token(integration.encrypted_access_token)
@@ -421,9 +422,7 @@ class IngestionService:
         if not integration or not self._token_needs_refresh(integration):
             return
         if not integration.encrypted_refresh_token:
-            raise ValueError(
-                f"Integration {integration.id} has no refresh token — user must reconnect"
-            )
+            raise MailLoginError(_NO_SAVED_LOGIN, permanent=True)
         new_access_token = await self._refresh_token(integration)
         adapter.set_access_token(new_access_token)
 
@@ -435,10 +434,10 @@ class IngestionService:
         self,
         integration_id: uuid.UUID,
         requesting_user_id: uuid.UUID,
-        query_filter: str | None = None,
-        sourced_for_job_id: uuid.UUID | None = None,
     ) -> IngestionImportRun:
         """Create an import run record and queue the Celery task.
+
+        The import brings every CV in the mailbox into the talent pool, with no job.
 
         Returns immediately — the actual import runs in the background.
         Rejects if there's already a RUNNING or PENDING run for this integration.
@@ -508,19 +507,14 @@ class IngestionService:
                     status_code=409,
                 )
 
-        default_query = query_filter or "has:attachment"
         run = await self._repo.create_import_run(
             integration_id=integration_id,
-            query_filter=default_query,
+            query_filter="has:attachment",
         )
         await self._db.commit()
 
         # Fire Celery task — passes IDs as strings (Celery JSON serialisation)
-        run_historical_import_task.delay(
-            str(run.id),
-            str(integration_id),
-            str(sourced_for_job_id) if sourced_for_job_id else None,
-        )
+        run_historical_import_task.delay(str(run.id), str(integration_id))
 
         logger.info(
             "Historical import triggered for integration %s, run %s",

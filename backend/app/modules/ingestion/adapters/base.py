@@ -26,6 +26,18 @@ class MailMessage:
     attachments: list[MailAttachment] = field(default_factory=list)
 
 
+class MailLoginError(Exception):
+    """The mail provider did not give us an access token.
+
+    ``permanent`` means trying again cannot help: the mailbox has to be reconnected.
+    The message is shown to the admin on the import page.
+    """
+
+    def __init__(self, message: str, *, permanent: bool) -> None:
+        super().__init__(message)
+        self.permanent = permanent
+
+
 class MailAdapter(ABC):
     """Abstract base for all mail provider adapters.
 
@@ -70,8 +82,8 @@ class MailAdapter(ABC):
     async def get_current_history_id(self) -> str:
         """Return the current sync cursor for this mailbox.
 
-        Called once after a successful historical import to seed the
-        continuous sync cursor.
+        Called when a historical import starts, to seed the continuous sync
+        cursor: mail that arrives while the import runs belongs to the sync.
         """
 
     @abstractmethod

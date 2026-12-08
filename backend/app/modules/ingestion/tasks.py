@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.celery_app import celery
 from app.core.config import settings
+from app.modules.ingestion.adapters.base import MailLoginError
 from app.modules.ingestion.enums import (
     STALE_RUN_TIMEOUT,
     ImportStatus,
@@ -145,18 +146,34 @@ async def _fetch_and_process_messages(
 @celery.task(
     bind=True,
     autoretry_for=(Exception,),
-    retry_backoff=True,
+    # 30s, 1, 2, 4 and 5 minutes: Zoho refuses new tokens for about ten minutes after too
+    # many requests, which a backoff of a few seconds never outlasted.
+    retry_backoff=30,
     retry_backoff_max=300,
+    retry_jitter=False,
     max_retries=5,
     time_limit=60 * 120,
     soft_time_limit=60 * 110,
 )
 def run_historical_import_task(self, run_id, integration_id, sourced_for_job_id=None):
-    asyncio.run(_run_import_async(run_id, integration_id, sourced_for_job_id))
+    asyncio.run(
+        _run_import_async(
+            run_id,
+            integration_id,
+            sourced_for_job_id,
+            final_attempt=self.request.retries >= self.max_retries,
+        )
+    )
+
+
+def _must_reconnect(exc: Exception) -> bool:
+    """Whether only reconnecting the mailbox can help. Any other failure leaves it connected,
+    so the next sync or import can simply try again."""
+    return isinstance(exc, MailLoginError) and exc.permanent
 
 
 async def _run_import_async(
-    run_id_str, integration_id_str, sourced_for_job_id_str=None
+    run_id_str, integration_id_str, sourced_for_job_id_str=None, final_attempt=True
 ):
     from app.core.storage import get_storage_service
     from app.modules.ingestion.attachment_filter import filter_message
@@ -194,6 +211,7 @@ async def _run_import_async(
             await db.commit()
             return
 
+        first_execution = run.started_at is None
         await repo.update_import_run(
             run_id,
             {
@@ -202,7 +220,7 @@ async def _run_import_async(
                 # started_at should reflect when the whole import began,
                 # not when this particular checkpointed execution picked
                 # it back up.
-                **({"started_at": datetime.now(UTC)} if run.started_at is None else {}),
+                **({"started_at": datetime.now(UTC)} if first_execution else {}),
             },
         )
         await db.commit()
@@ -220,6 +238,22 @@ async def _run_import_async(
 
         try:
             adapter = await service.get_valid_adapter(integration)
+
+            # The 15-minute sync takes over from the moment the import starts. Doing this when
+            # it ended lost every email that arrived during the hours it ran. A later
+            # execution of the same run leaves the cursor alone: the sync has moved it on.
+            if first_execution or integration.sync_cursor is None:
+                try:
+                    cursor = await adapter.get_current_history_id()
+                    await repo.update_integration(
+                        integration_id,
+                        {"sync_cursor": cursor, "last_synced_at": datetime.now(UTC)},
+                    )
+                    await db.commit()
+                except httpx.HTTPError:
+                    # Tried again by the next execution, or once the import is done.
+                    logger.warning("Failed to set sync cursor", exc_info=True)
+
             query = run.query_filter or "has:attachment"
             page_token = run.resume_page_token
             pages_fetched = 0
@@ -304,6 +338,9 @@ async def _run_import_async(
                         "emails_skipped": skipped,
                         "emails_failed": failed,
                         "emails_deduplicated": deduplicated,
+                        # Saved with the counts, so a retry goes on from the next page
+                        # instead of starting the mailbox, and the counts, over.
+                        "resume_page_token": page_token,
                     },
                 )
                 await db.commit()
@@ -319,10 +356,6 @@ async def _run_import_async(
                 # task resumes from resume_page_token with today's counts
                 # already persisted above, so nothing is lost or redone.
                 if time.monotonic() - task_start_monotonic > _TASK_DEADLINE_SECONDS:
-                    await repo.update_import_run(
-                        run_id, {"resume_page_token": page_token}
-                    )
-                    await db.commit()
                     run_historical_import_task.delay(
                         run_id_str, integration_id_str, sourced_for_job_id_str
                     )
@@ -334,14 +367,16 @@ async def _run_import_async(
                     )
                     return
 
-            try:
-                new_cursor = await adapter.get_current_history_id()
-                await repo.update_integration(
-                    integration_id,
-                    {"sync_cursor": new_cursor, "last_synced_at": datetime.now(UTC)},
-                )
-            except Exception:
-                logger.warning("Failed to update sync cursor", exc_info=True)
+            if integration.sync_cursor is None:
+                # Could not be set at the start: better late than no sync at all.
+                try:
+                    cursor = await adapter.get_current_history_id()
+                    await repo.update_integration(
+                        integration_id,
+                        {"sync_cursor": cursor, "last_synced_at": datetime.now(UTC)},
+                    )
+                except Exception:
+                    logger.warning("Failed to set sync cursor", exc_info=True)
 
             await repo.update_import_run(
                 run_id,
@@ -353,6 +388,7 @@ async def _run_import_async(
                     "emails_failed": failed,
                     "emails_deduplicated": deduplicated,
                     "resume_page_token": None,
+                    "error_message": None,
                     "completed_at": datetime.now(UTC),
                 },
             )
@@ -369,6 +405,10 @@ async def _run_import_async(
 
         except Exception as exc:
             logger.exception("Import run %s failed", run_id)
+            if not final_attempt and not _must_reconnect(exc):
+                # Celery tries again in a moment, from the last saved page. The run is still
+                # going: calling it failed here let a second import start beside it.
+                raise
             await repo.update_import_run(
                 run_id,
                 {
@@ -381,10 +421,13 @@ async def _run_import_async(
                     "completed_at": datetime.now(UTC),
                 },
             )
-            await repo.update_integration(
-                integration_id,
-                {"status": IntegrationStatus.ERROR.value, "error_message": str(exc)},
-            )
+            if _must_reconnect(exc):
+                await repo.update_integration(
+                    integration_id,
+                    {"status": IntegrationStatus.ERROR.value, "error_message": str(exc)},
+                )
+                await db.commit()
+                return  # trying again cannot help
             await db.commit()
             raise
         finally:
@@ -495,6 +538,12 @@ async def _sync_one(integration):
         try:
             adapter = await service.get_valid_adapter(fresh)
         except Exception as e:
+            if not _must_reconnect(e):
+                # Marking it as an error would stop the sync for good over a passing fault.
+                logger.warning(
+                    "sync_one: login failed for now for %s", fresh.id, exc_info=True
+                )
+                return
             await repo.update_integration(
                 fresh.id,
                 {
