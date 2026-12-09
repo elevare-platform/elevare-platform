@@ -48,6 +48,27 @@ logger = logging.getLogger(__name__)
 
 _NO_SAVED_LOGIN = "There is no saved login for this mailbox. Reconnect the mailbox."
 
+# Connecting a mailbox: the "state" sent to Google or Zoho is a random value kept here for ten
+# minutes, pointing at the admin who asked. The callback accepts only a value it finds, once.
+# It used to be the admin's own id plus a random part that was never checked, so anyone who
+# knew an admin's id could attach their own mailbox to that admin.
+_OAUTH_STATE_KEY = "mail_oauth_state:{}"
+_OAUTH_STATE_SECONDS = 10 * 60
+
+
+async def issue_oauth_state(redis, user_id: uuid.UUID) -> str:
+    state = secrets.token_urlsafe(32)
+    await redis.setex(_OAUTH_STATE_KEY.format(state), _OAUTH_STATE_SECONDS, str(user_id))
+    return state
+
+
+async def claim_oauth_state(redis, state: str) -> uuid.UUID | None:
+    """The admin a callback's state was issued to, or None if it is unknown, expired or used."""
+    value = await redis.getdel(_OAUTH_STATE_KEY.format(state))
+    if value is None:
+        return None
+    return uuid.UUID(value.decode() if isinstance(value, bytes) else value)
+
 
 def _get_fernet() -> Fernet:
     """Return a Fernet instance. Raises clearly if key is not configured."""
@@ -93,12 +114,11 @@ class IngestionService:
     # OAuth — Gmail
     # ------------------------------------------------------------------ #
 
-    def get_gmail_auth_url(self, user_id: uuid.UUID) -> str:
-        """Build and return the Google OAuth2 authorisation URL."""
+    def get_gmail_auth_url(self, state: str) -> str:
+        """Build and return the Google OAuth2 authorisation URL (state: issue_oauth_state)."""
         if not settings.gmail_client_id:
             raise RuntimeError("GMAIL_CLIENT_ID is not configured")
 
-        state = f"{user_id}:{secrets.token_urlsafe(16)}"
         return gmail_build_auth_url(
             client_id=settings.gmail_client_id,
             redirect_uri=settings.gmail_redirect_uri,
@@ -163,12 +183,11 @@ class IngestionService:
     # OAuth — Zoho
     # ------------------------------------------------------------------ #
 
-    def get_zoho_auth_url(self, user_id: uuid.UUID) -> str:
-        """Build and return the Zoho OAuth2 authorisation URL."""
+    def get_zoho_auth_url(self, state: str) -> str:
+        """Build and return the Zoho OAuth2 authorisation URL (state: issue_oauth_state)."""
         if not settings.zoho_client_id:
             raise RuntimeError("ZOHO_CLIENT_ID is not configured")
 
-        state = f"{user_id}:{secrets.token_urlsafe(16)}"
         return zoho_build_auth_url(
             client_id=settings.zoho_client_id,
             redirect_uri=settings.zoho_redirect_uri,

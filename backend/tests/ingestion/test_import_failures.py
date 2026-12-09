@@ -1,5 +1,6 @@
 """What an import or a sync does when the mail provider fails, and where the sync starts from."""
 
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -131,6 +132,82 @@ async def test_only_a_login_that_is_gone_stops_the_sync(
     await ingestion_tasks._sync_one(integration)
 
     assert integration.status == status.value
+
+
+# --- the 15-minute sync and an email it could not fetch -------------------------------------------
+
+
+def status_error(code):
+    request = httpx.Request("GET", "https://mail.zoho.test")
+    return httpx.HTTPStatusError("x", request=request, response=httpx.Response(code, request=request))
+
+
+@pytest.mark.parametrize(
+    ("error", "cursor"),
+    [
+        (httpx.ConnectError("down"), "1"),  # fetched again next time
+        (status_error(429), "1"),
+        (FOR_NOW, "1"),
+        (status_error(500), "2"),  # Zoho's answer for an email that is gone: let go
+    ],
+)
+async def test_the_sync_fetches_again_an_email_it_could_not_fetch_for_now(
+    db_session, monkeypatch, adapter, error, cursor
+):
+    monkeypatch.setattr(ingestion_tasks, "_RATE_LIMIT_DELAY", 0)
+    adapter.get_history_since.return_value = (["m1", "m2"], "2")
+    adapter.get_message.side_effect = [error, _no_attachment_message("m2")]
+    integration = await _make_connected_integration(db_session, sync_cursor="1")
+
+    await ingestion_tasks._sync_one(integration)
+
+    assert integration.sync_cursor == cursor
+    assert integration.last_synced_at is not None
+
+
+# --- connecting a mailbox ---------------------------------------------------------------------------
+
+
+class FakeRedis:
+    def __init__(self):
+        self.data = {}
+
+    async def setex(self, key, seconds, value):
+        self.data[key] = value.encode()
+
+    async def getdel(self, key):
+        return self.data.pop(key, None)
+
+
+async def test_a_connect_callback_is_accepted_only_with_a_state_issued_to_an_admin_once():
+    from app.modules.ingestion.service import claim_oauth_state, issue_oauth_state
+
+    redis = FakeRedis()
+    admin_id = uuid.uuid4()
+    state = await issue_oauth_state(redis, admin_id)
+
+    assert str(admin_id) not in state  # nothing in it says who asked
+    assert await claim_oauth_state(redis, f"{admin_id}:guessed") is None
+    assert await claim_oauth_state(redis, state) == admin_id
+    assert await claim_oauth_state(redis, state) is None  # used once
+
+
+async def test_a_forged_callback_attaches_no_mailbox(db_session, monkeypatch):
+    from app.modules.ingestion.router import zoho_callback
+
+    handle = AsyncMock()
+    monkeypatch.setattr(IngestionService, "handle_zoho_callback", handle)
+    admin_id = uuid.uuid4()
+
+    reply = await zoho_callback(
+        code="attacker-code",
+        state=f"{admin_id}:anything",
+        service=IngestionService(db_session, AsyncMock()),
+        redis=FakeRedis(),
+    )
+
+    assert "connected=error" in reply.headers["location"]
+    handle.assert_not_awaited()
 
 
 # --- the login replies ----------------------------------------------------------------------------

@@ -172,6 +172,19 @@ def _must_reconnect(exc: Exception) -> bool:
     return isinstance(exc, MailLoginError) and exc.permanent
 
 
+def _worth_fetching_again(exc: Exception) -> bool:
+    """Whether an email that could not be fetched may well be fetched next time: the network,
+    a rate limit, an outage, a login that failed for now. Zoho answers 500 for an email that is
+    gone (deleted, corrupt, spam), and that one is let go, or it would block the sync."""
+    if isinstance(exc, MailLoginError):
+        return not exc.permanent
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (401, 408, 429, 502, 503, 504)
+    return False
+
+
 async def _run_import_async(
     run_id_str, integration_id_str, sourced_for_job_id_str=None, final_attempt=True
 ):
@@ -585,6 +598,9 @@ async def _sync_one(integration):
             "sync_one: %d new message(s) for %s", len(new_ids), fresh.email_address
         )
         processed = skipped = failed = deduplicated = 0
+        # The cursor stays where it is when an email could not be fetched for a passing reason,
+        # so the next sync fetches it again. Moving on lost it until the next full import.
+        hold_cursor = False
 
         for message_id in new_ids:
             await asyncio.sleep(_RATE_LIMIT_DELAY)
@@ -592,8 +608,13 @@ async def _sync_one(integration):
                 message = await _get_message_with_refresh(
                     service, fresh.id, adapter, message_id
                 )
-            except Exception:
+            except Exception as exc:
                 failed += 1
+                if _worth_fetching_again(exc):
+                    hold_cursor = True
+                logger.warning(
+                    "sync_one: could not fetch message %s", message_id, exc_info=True
+                )
                 continue
 
             result = filter_message(message)
@@ -619,10 +640,12 @@ async def _sync_one(integration):
                 except Exception:
                     failed += 1
 
+        # The emails handled now are fetched again with the held one next time; the CVs in them
+        # are then found as duplicates, which costs no reading.
         await repo.update_integration(
             fresh.id,
             {
-                "sync_cursor": new_cursor,
+                **({} if hold_cursor else {"sync_cursor": new_cursor}),
                 "last_synced_at": datetime.now(UTC),
                 "status": IntegrationStatus.CONNECTED.value,
                 "error_message": None,
@@ -630,12 +653,13 @@ async def _sync_one(integration):
         )
         await db.commit()
         logger.info(
-            "sync_one: done %s — processed=%d skipped=%d dedup=%d failed=%d",
+            "sync_one: done %s — processed=%d skipped=%d dedup=%d failed=%d%s",
             fresh.email_address,
             processed,
             skipped,
             deduplicated,
             failed,
+            " (cursor held, fetching again next time)" if hold_cursor else "",
         )
 
     await engine.dispose()

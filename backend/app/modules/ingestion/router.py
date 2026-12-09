@@ -19,7 +19,7 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.dependencies import get_db, require_role
+from app.core.dependencies import get_db, get_redis_client, require_role
 from app.core.storage import get_storage_service
 from app.modules.ingestion.schema import (
     GmailConnectResponse,
@@ -27,7 +27,11 @@ from app.modules.ingestion.schema import (
     IntegrationResponse,
     TriggerImportRequest,
 )
-from app.modules.ingestion.service import IngestionService
+from app.modules.ingestion.service import (
+    IngestionService,
+    claim_oauth_state,
+    issue_oauth_state,
+)
 from app.modules.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -56,19 +60,22 @@ def _get_service(db: AsyncSession = Depends(get_db)) -> IngestionService:
 async def connect_gmail(
     current_user: User = Depends(_require_admin),
     service: IngestionService = Depends(_get_service),
+    redis=Depends(get_redis_client),
 ):
     """Initiate Gmail OAuth2 flow. Returns the URL to redirect the user to."""
-    auth_url = service.get_gmail_auth_url(current_user.id)
-    return GmailConnectResponse(auth_url=auth_url)
+    state = await issue_oauth_state(redis, current_user.id)
+    return GmailConnectResponse(auth_url=service.get_gmail_auth_url(state))
 
 
 @router.get("/connect/zoho", response_model=GmailConnectResponse)
 async def connect_zoho(
     current_user: User = Depends(_require_admin),
     service: IngestionService = Depends(_get_service),
+    redis=Depends(get_redis_client),
 ):
     """Initiate Zoho Mail OAuth2 flow. Returns the URL to redirect the user to."""
-    auth_url = service.get_zoho_auth_url(current_user.id)
+    state = await issue_oauth_state(redis, current_user.id)
+    auth_url = service.get_zoho_auth_url(state)
     return GmailConnectResponse(
         auth_url=auth_url,
         message="Redirect the user to auth_url to connect their Zoho Mail account",
@@ -80,15 +87,16 @@ async def gmail_callback(
     code: str = Query(..., description="OAuth authorisation code from Google"),
     state: str = Query(..., description="State parameter echoed back by Google"),
     service: IngestionService = Depends(_get_service),
+    redis=Depends(get_redis_client),
 ):
     """OAuth callback — Google redirects here after the user approves.
 
     Stores the integration then redirects the browser back to the
     frontend mail ingestion page with a success indicator.
     """
-    try:
-        user_id = uuid.UUID(state.split(":")[0])
-    except (ValueError, IndexError):
+    user_id = await claim_oauth_state(redis, state)
+    if user_id is None:
+        logger.warning("Gmail OAuth callback with an unknown or used state")
         return RedirectResponse(
             url=f"{settings.app_url}/admin/mail-ingestion?connected=error",
             status_code=302,
@@ -118,11 +126,12 @@ async def zoho_callback(
     code: str = Query(..., description="OAuth authorisation code from Zoho"),
     state: str = Query(..., description="State parameter echoed back by Zoho"),
     service: IngestionService = Depends(_get_service),
+    redis=Depends(get_redis_client),
 ):
     """OAuth callback — Zoho redirects here after the user approves."""
-    try:
-        user_id = uuid.UUID(state.split(":")[0])
-    except (ValueError, IndexError):
+    user_id = await claim_oauth_state(redis, state)
+    if user_id is None:
+        logger.warning("Zoho OAuth callback with an unknown or used state")
         return RedirectResponse(
             url=f"{settings.app_url}/admin/mail-ingestion?connected=error",
             status_code=302,
