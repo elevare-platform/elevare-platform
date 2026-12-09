@@ -697,6 +697,10 @@ async def _process_attachment(
 
     # The same hash the manual upload uses, so the same CV matches on both paths.
     cv_hash = compute_cv_hash(cv_text, attachment_data)
+    # The same person (dedupe): the email in the CV; the sender's only when the CV has none, and
+    # then only against accounts.
+    cv_email = dedupe.email_from_cv_text(cv_text)
+    account_email = cv_email or dedupe.normalise_email(sender_email)
     storage = get_storage_service()
     parsing_repo = CVParsingRepo(db, storage)
 
@@ -724,7 +728,25 @@ async def _process_attachment(
         # Same rule as an upload by hand (talent_pool/dedupe.py): only what this owner can see
         # counts, whether or not the earlier copy has finished parsing or been stored.
         await dedupe.lock_cv(db, cv_hash)
-        found = await dedupe.find_in_scope(db, cv_hash, owner_id, owner_is_admin)
+        if cv_email:
+            await dedupe.lock_person(db, cv_email)
+
+        # Someone already here as themselves is not read or added again (nothing is paid).
+        if sourced_for_job_id is not None:
+            people = await dedupe.candidate_accounts(
+                db, account_email, cv_hash, active_only=False
+            )
+            if await dedupe.application_for(db, sourced_for_job_id, people):
+                await db.commit()
+                return "deduplicated"
+        if owner_is_admin and await dedupe.candidate_accounts(
+            db, account_email, cv_hash, active_only=True
+        ):
+            await db.commit()
+            logger.info("Skipped a CV from message %s: the person has an account", message_id)
+            return "deduplicated"
+
+        found = await dedupe.find_in_scope(db, cv_hash, owner_id, owner_is_admin, email=cv_email)
         decision = dedupe.decide(found, sourced_for_job_id, owner_id)
         if decision.action == "duplicate":
             await db.commit()  # ends the transaction and the lock
@@ -746,6 +768,7 @@ async def _process_attachment(
                 parse_status=CVParsingStatus(parsed.parse_status),
                 parsed_data=parsed.parsed_data,
                 r2_key=parsed.r2_key,
+                contact_email=cv_email,
             )
             profile = TalentPoolProfiles(
                 parsed_submission_id=copy.id,
@@ -767,6 +790,7 @@ async def _process_attachment(
         cv_text_hash=cv_hash,
         parse_status=CVParsingStatus.PENDING,
         r2_key=None,
+        contact_email=cv_email,
     )
     await db.flush()
 

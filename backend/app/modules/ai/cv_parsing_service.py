@@ -87,10 +87,19 @@ class CVParsingService:
         submission with no profile behind it). The same function is used for CVs that
         arrive by mail, so the same CV gets the same hash on both paths.
         """
+        return CVParsingService.identify(file, filename)[0]
+
+    @staticmethod
+    def identify(file: bytes, filename: str) -> tuple[str, str | None]:
+        """``fingerprint``, plus the email at the top of the CV (or None): what recognises the
+        same person (talent_pool/dedupe.py). Read from the text, before any paid model read."""
+        from app.modules.talent_pool.dedupe import email_from_cv_text
+
         # Validate PDF — synchronous, fast
         validate_pdf_upload(file, filename)
         # Layer 1: text extraction — synchronous
-        return compute_cv_hash(extract_text_from_pdf(file).text, file)
+        cv_text = extract_text_from_pdf(file).text
+        return compute_cv_hash(cv_text, file), email_from_cv_text(cv_text)
 
     async def submit_cv_for_parsing(
         self,
@@ -103,8 +112,10 @@ class CVParsingService:
         Returns a ParsedCVSubmission row immediately — either COMPLETED (cache
         hit) or PENDING (cache miss, Celery task queued).
         """
-        cv_text_hash = self.fingerprint(file, filename)
-        staged = await self.stage_cv(uploaded_by, file, filename, cv_text_hash)
+        cv_text_hash, contact_email = self.identify(file, filename)
+        staged = await self.stage_cv(
+            uploaded_by, file, filename, cv_text_hash, contact_email=contact_email
+        )
         await self._db.commit()
         staged.dispatch()
         return staged.submission
@@ -115,6 +126,8 @@ class CVParsingService:
         file: bytes,
         filename: str,
         cv_text_hash: str,
+        *,
+        contact_email: str | None = None,
     ) -> "StagedSubmission":
         """Create the submission row (flushed, NOT committed) and say what to run after.
 
@@ -160,6 +173,7 @@ class CVParsingService:
                 CVParsingStatus.COMPLETED.value,
                 parsed_data,
                 r2_key=r2_key,
+                contact_email=contact_email,
             )
             logger.info("CV Parse cache hit", extra={"hash": cv_text_hash})
 
@@ -182,6 +196,7 @@ class CVParsingService:
             cv_text_hash,
             parse_status=CVParsingStatus.PENDING.value,
             r2_key=None,  # set by the Celery task once uploaded
+            contact_email=contact_email,
         )
 
         def dispatch_cache_miss() -> None:

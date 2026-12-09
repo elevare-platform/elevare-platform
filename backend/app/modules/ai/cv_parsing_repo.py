@@ -35,6 +35,7 @@ class CVParsingRepo:
         parse_status: CVParsingStatus,
         parsed_data: dict | None = None,
         r2_key: str | None = None,
+        contact_email: str | None = None,
     ) -> ParsedCVSubmission:
         """Create a new ParsedCVSubmission record and return it."""
         submission = ParsedCVSubmission(
@@ -44,6 +45,7 @@ class CVParsingRepo:
             parse_status=parse_status,
             parsed_data=parsed_data,
             r2_key=r2_key,
+            contact_email=contact_email,
         )
         self._db.add(submission)
         await self._db.flush()
