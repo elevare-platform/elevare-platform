@@ -21,19 +21,141 @@ The rule, in short:
 It does not matter whether the earlier copy has finished parsing or been stored yet.
 
 Two uploads of the same CV at the same moment take turns (``lock_cv``).
+
+The same PERSON, not only the same file (docs/08_DECISIONS.md, "Duplicates are stopped per person,
+on every entry path"): a CV is also matched by the email written at its top (``email_from_cv_text``),
+which is free to read before the paid model read. On top of the rules above:
+  * Someone who already applied for the job a CV is uploaded for is not added: their application
+    and its score are already on the job (``already_applied``). Any uploader.
+  * For the shared pool only (an admin's upload, the mail import), a CV of someone with their own
+    active candidate account is not added: their own profile is what is shown (``registered``). An
+    employer's own upload is never told this, or any employer could find out who has an account
+    here by uploading a CV; it gets the employer's own copy, as before.
+  * The email in a CV matches another CV with the same email in the uploader's view, exactly as an
+    identical file does.
+Name and phone never count. A mail sender's address counts only against accounts, and only when
+the CV itself has no email (the email in the CV wins).
 """
 
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cv_pipeline.layer4_deterministic import EMAIL_PATTERN
 from app.modules.ai.models import ParsedCVSubmission
 from app.modules.talent_pool.models import TalentPoolProfiles
-from app.modules.users.enums import UserRole
+from app.modules.users.enums import AccountStatus, UserRole
 from app.modules.users.models import User
+
+# Where in a CV its owner's email is looked for: the top, where contact details go. A referee's or
+# a former employer's address further down must not make two different people one.
+EMAIL_SEARCH_CHARS = 2000
+_EMAIL = re.compile(EMAIL_PATTERN, re.VERBOSE)
+# Addresses that are not one person's: template placeholders, and shared office or agency
+# mailboxes that many CVs can carry. Matching on them would make strangers one person.
+_NOT_A_PERSON_DOMAINS = {"example.com", "example.org", "example.net", "domain.com", "yourdomain.com"}
+_NOT_A_PERSON_NAMES = {
+    "email", "youremail", "your.email", "yourname", "your.name", "name", "example", "johndoe",
+    "john.doe", "info", "hello", "contact", "admin", "hr", "careers", "jobs", "recruitment",
+    "noreply", "no-reply",
+}  # fmt: skip
+
+
+def normalise_email(raw: str | None) -> str | None:
+    """An email as it is stored and compared (lower case, trimmed), or None when it is not one
+    person's address."""
+    if not raw:
+        return None
+    email = raw.strip().strip(".").lower()
+    if len(email) > 320 or not _EMAIL.fullmatch(email):
+        return None
+    name, _, domain = email.rpartition("@")
+    if domain in _NOT_A_PERSON_DOMAINS or name in _NOT_A_PERSON_NAMES:
+        return None
+    return email
+
+
+def email_from_cv_text(cv_text: str | None) -> str | None:
+    """The first personal email at the top of a CV's text, or None."""
+    for match in _EMAIL.finditer((cv_text or "")[:EMAIL_SEARCH_CHARS]):
+        email = normalise_email(match.group(0))
+        if email:
+            return email
+    return None
+
+
+async def lock_person(db: AsyncSession, email: str) -> None:
+    """Like ``lock_cv``, for two different files of the same person arriving at once. Always
+    taken AFTER ``lock_cv``, so two uploads never wait for each other in opposite orders."""
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"person:{email}"},
+    )
+
+
+async def candidate_accounts(
+    db: AsyncSession, email: str | None, cv_hash: str | None, *, active_only: bool
+) -> list[uuid.UUID]:
+    """The candidate accounts this person is: by the account's email, by the email in a CV on a
+    candidate's own profile, or by the identical CV file on one."""
+    from app.modules.candidates.models import CandidateCvs, CandidateProfile
+
+    by_cv = []
+    if email:
+        by_cv.append(ParsedCVSubmission.contact_email == email)
+    if cv_hash:
+        by_cv.append(ParsedCVSubmission.cv_text_hash == cv_hash)
+    if not by_cv:
+        return []
+    owners = (
+        select(CandidateProfile.user_id)
+        .join(CandidateCvs, CandidateCvs.candidate_id == CandidateProfile.id)
+        .join(ParsedCVSubmission, ParsedCVSubmission.id == CandidateCvs.submission_id)
+        .where(or_(*by_cv))
+    )
+    who = User.id.in_(owners)
+    if email:
+        who = or_(func.lower(User.email) == email, who)
+    query = select(User.id).where(who, User.role == UserRole.CANDIDATE.value)
+    if active_only:
+        query = query.where(User.account_status == AccountStatus.ACTIVE.value)
+    return list((await db.execute(query)).scalars().all())
+
+
+async def application_for(db: AsyncSession, job_id: uuid.UUID, candidate_ids: list[uuid.UUID]):
+    """The application one of these candidates made for this job, or None."""
+    from app.modules.applications.models import Application
+
+    if not candidate_ids:
+        return None
+    result = await db.execute(
+        select(Application)
+        .where(Application.job_id == job_id, Application.candidate_id.in_(candidate_ids))
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def own_pool_profile(
+    db: AsyncSession, candidate_ids: list[uuid.UUID]
+) -> TalentPoolProfiles | None:
+    """A registered candidate's own talent pool profile, if they have one yet."""
+    from app.modules.candidates.models import CandidateProfile
+
+    if not candidate_ids:
+        return None
+    result = await db.execute(
+        select(TalentPoolProfiles)
+        .join(CandidateProfile, TalentPoolProfiles.candidate_profile_id == CandidateProfile.id)
+        .where(CandidateProfile.user_id.in_(candidate_ids))
+        .order_by(TalentPoolProfiles.created_at)
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
 
 ARCHIVED = "archived"
 
@@ -59,9 +181,14 @@ async def lock_cv(db: AsyncSession, cv_hash: str) -> None:
 
 
 async def find_in_scope(
-    db: AsyncSession, cv_hash: str, owner_id: uuid.UUID, owner_is_admin: bool
+    db: AsyncSession,
+    cv_hash: str,
+    owner_id: uuid.UUID,
+    owner_is_admin: bool,
+    email: str | None = None,
 ) -> list[TalentPoolProfiles]:
-    """Profiles with this CV content that the uploader can already see, newest first.
+    """Profiles with this CV content, or of the person with this email (from the CV), that the
+    uploader can already see, newest first.
 
     Same visibility as the pool listing: an employer sees what they added and what an admin
     added; an admin's own pool is the platform pool (what admins added), so an admin upload never
@@ -85,7 +212,9 @@ async def find_in_scope(
             TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
         )
         .where(
-            ParsedCVSubmission.cv_text_hash == cv_hash,
+            or_(ParsedCVSubmission.cv_text_hash == cv_hash, ParsedCVSubmission.contact_email == email)
+            if email
+            else ParsedCVSubmission.cv_text_hash == cv_hash,
             TalentPoolProfiles.status != ARCHIVED,
             visible,
         )

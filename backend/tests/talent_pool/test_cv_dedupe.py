@@ -22,6 +22,7 @@ from app.modules.ai.cv_parsing_service import CVParsingService, compute_cv_hash
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import ParsedCVSubmission
 from app.modules.talent_pool import service as pool_service
+from app.modules.talent_pool.dedupe import email_from_cv_text
 from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.schema import TalentPoolSubmitRequest
 from app.modules.talent_pool.service import TalentPoolService
@@ -42,17 +43,19 @@ class StubCVService(CVParsingService):
         self.dispatched = []
         self.fail_on = set()
 
-    def fingerprint(self, file: bytes, filename: str) -> str:
+    def identify(self, file: bytes, filename: str) -> tuple[str, str | None]:
+        """The file's bytes stand for its text, so a test CV can carry an email."""
         if filename in self.fail_on:
             raise ValueError(f"{filename} is not a valid PDF")
-        return hashlib.sha256(file).hexdigest()
+        return hashlib.sha256(file).hexdigest(), email_from_cv_text(file.decode(errors="ignore"))
 
-    async def stage_cv(self, uploaded_by, file, filename, cv_text_hash):
+    async def stage_cv(self, uploaded_by, file, filename, cv_text_hash, *, contact_email=None):
         submission = ParsedCVSubmission(
             filename=filename,
             uploaded_by=uploaded_by.id,
             cv_text_hash=cv_text_hash,
             parse_status=PENDING,
+            contact_email=contact_email,
         )
         self._db.add(submission)
         await self._db.flush()

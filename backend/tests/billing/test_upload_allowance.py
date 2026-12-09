@@ -40,6 +40,9 @@ class RealStageService(CVParsingService):
     def fingerprint(self, file: bytes, filename: str) -> str:
         return hashlib.sha256(file).hexdigest()
 
+    def identify(self, file: bytes, filename: str) -> tuple[str, str | None]:
+        return self.fingerprint(file, filename), None
+
 
 @pytest.fixture(autouse=True)
 def setup(monkeypatch):

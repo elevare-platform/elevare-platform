@@ -384,6 +384,23 @@ async def _run_pipeline_async(
                     "error_message": None,
                 },
             )
+            # The email that recognises this person (talent_pool/dedupe.py), when reading the
+            # text at upload found none (a Word file, an address lower down). Never replaces one.
+            from sqlalchemy import update
+
+            from app.modules.ai.models import ParsedCVSubmission
+            from app.modules.talent_pool.dedupe import normalise_email
+
+            found_email = normalise_email(parsed_data.get("email"))
+            if found_email:
+                await db.execute(
+                    update(ParsedCVSubmission)
+                    .where(
+                        ParsedCVSubmission.id == submission_id,
+                        ParsedCVSubmission.contact_email.is_(None),
+                    )
+                    .values(contact_email=found_email)
+                )
 
             # An unreadable parse is not cached: the same CV uploaded again must be
             # read again, not handed this empty profile for the next 7 days.

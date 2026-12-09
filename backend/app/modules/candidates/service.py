@@ -603,21 +603,20 @@ class CandidateService:
 
         # Trigger CV parsing pipeline — create a ParsedCVSubmission row for tracking
         try:
-            import hashlib
-            import hmac as hmac_module
             import json
 
-            from app.core.config import settings
             from app.core.cv_pipeline.layer1_extraction import extract_text_from_pdf
+            from app.modules.ai.cv_parsing_service import compute_cv_hash
             from app.modules.ai.enums import CVParsingStatus
             from app.modules.ai.models import ParsedCVSubmission
+            from app.modules.talent_pool.dedupe import email_from_cv_text
 
             text_result = extract_text_from_pdf(file)
-            cv_text_hash = hmac_module.new(
-                settings.hmac_secret.encode(),
-                (text_result.text or "").encode(),
-                hashlib.sha256,
-            ).hexdigest()
+            # The same hash and email as every other way a CV comes in (talent_pool/dedupe.py),
+            # so this person is recognised when their CV also arrives by mail or by hand. (This
+            # used to hash the text even when there was none, giving every such file one hash.)
+            cv_text_hash = compute_cv_hash(text_result.text, file)
+            contact_email = email_from_cv_text(text_result.text)
             cache_key = f"cv_parse:{cv_text_hash}"
 
             # Check Redis cache
@@ -638,6 +637,7 @@ class CandidateService:
                     cv_text_hash=cv_text_hash,
                     parse_status=CVParsingStatus.COMPLETED.value,
                     parsed_data=parsed_data,
+                    contact_email=contact_email,
                 )
                 self._db.add(submission)
                 await self._db.flush()
@@ -650,6 +650,7 @@ class CandidateService:
                     r2_key=uploaded_key,
                     cv_text_hash=cv_text_hash,
                     parse_status=CVParsingStatus.PENDING.value,
+                    contact_email=contact_email,
                 )
                 self._db.add(submission)
                 await self._db.flush()

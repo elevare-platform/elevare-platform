@@ -176,6 +176,10 @@ class User(BaseModel):
     )
 
 
+# An account found by email whatever the case it was typed in (talent_pool/dedupe.py).
+sa.Index("ix_users_email_lower", sa.func.lower(User.email))
+
+
 class UserProfile(BaseModel):
     """Optional user profile — avatar and location details for any user type."""
 

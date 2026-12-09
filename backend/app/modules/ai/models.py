@@ -27,6 +27,7 @@ class ParsedCVSubmission(BaseModel):
         Index("ix_parsed_cv_submissions_uploaded_by", "uploaded_by"),
         Index("ix_parsed_cv_submissions_parse_status", "parse_status"),
         Index("ix_parsed_cv_submissions_cv_text_hash", "cv_text_hash"),
+        Index("ix_parsed_cv_submissions_contact_email", "contact_email"),
     )
 
     uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
@@ -37,6 +38,9 @@ class ParsedCVSubmission(BaseModel):
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     r2_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     cv_text_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The candidate's email as written in the CV, lower-cased (talent_pool/dedupe.py), or None.
+    # How the same person is recognised across CVs and accounts.
+    contact_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     parse_status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,

@@ -255,14 +255,16 @@ function UploadDrawer({ open, onClose, onUploaded, jobs, defaultJobId }) {
               <p className="text-xs font-semibold text-text-muted uppercase tracking-wide">Results</p>
               {results.map((r, i) => {
                 // queued: added; attached: it was already in the pool without a job and is
-                // now on this one; duplicate: already in the pool, nothing was added.
+                // now on this one; duplicate: already in the pool, nothing was added;
+                // already_applied / registered: the person is already here (r.error says how).
                 const added = r.status === 'queued' || r.status === 'attached'
+                const alreadyHere = ['duplicate', 'already_applied', 'registered'].includes(r.status)
                 return (
                   <div key={i} className={cn(
                     'flex items-center gap-2 px-3 py-2 rounded-lg border text-xs',
                     added
                       ? 'border-green-200 bg-green-50 text-green-700'
-                      : r.status === 'duplicate'
+                      : alreadyHere
                       ? 'border-amber-200 bg-amber-50 text-amber-700'
                       : 'border-red-200 bg-red-50 text-red-700'
                   )}>

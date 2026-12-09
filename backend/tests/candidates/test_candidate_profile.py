@@ -1,5 +1,7 @@
 """Tests for candidate profile, CV, and document endpoints."""
 
+import uuid
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -266,6 +268,37 @@ async def test_cv_upload_succeeds(client, db_session):
     assert body["filename"] == "resume.pdf"
     assert "key" in body
     assert body["is_default"] is True  # first CV is always default
+
+
+@pytest.mark.asyncio
+async def test_a_candidates_own_cv_keeps_its_email_and_the_shared_hash(client, db_session, monkeypatch):
+    """So the same person is recognised when their CV also arrives by mail or by hand."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.modules.ai import tasks as ai_tasks
+    from app.modules.ai.cv_parsing_service import compute_cv_hash
+    from app.modules.ai.models import ParsedCVSubmission
+
+    text = "Ada Obi\nAda.Obi@Gmail.com\nQuantity Surveyor"
+    monkeypatch.setattr(
+        "app.core.cv_pipeline.layer1_extraction.extract_text_from_pdf",
+        lambda data: SimpleNamespace(text=text),
+    )
+    monkeypatch.setattr(ai_tasks.run_full_pipeline_task, "delay", MagicMock())
+    token = await get_active_token(client, db_session)
+
+    resp = await client.post(
+        "/api/v1/candidates/me/cv",
+        files={"file": ("resume.pdf", make_pdf_bytes(), "application/pdf")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert resp.status_code == 201
+    cv = await db_session.get(CandidateCvs, uuid.UUID(resp.json()["id"]))
+    submission = await db_session.get(ParsedCVSubmission, cv.submission_id)
+    assert submission.contact_email == "ada.obi@gmail.com"
+    assert submission.cv_text_hash == compute_cv_hash(text, b"")
 
 
 @pytest.mark.asyncio

@@ -284,6 +284,17 @@ describe('TalentPoolPage, uploading a CV that may already be in the pool', () =>
     expect(screen.getByText('Already in pool, for a job')).toBeInTheDocument()
   })
 
+  it('shows a person who already applied as already here, not as a failure', async () => {
+    const message = "This person has already applied for this job. Their application and its score are on the job's applicants list."
+    await uploadAndGet([
+      { filename: 'ada.pdf', status: 'already_applied', profile_id: null, submission_id: null, linked_job_id: null, error: message },
+    ])
+
+    const row = (await screen.findByText(message)).closest('div')
+    expect(row.className).toContain('amber')
+    expect(row.className).not.toContain('red')
+  })
+
   it('still shows a file that failed with its reason', async () => {
     await uploadAndGet([{ filename: 'bad.pdf', status: 'failed', error: 'bad.pdf is not a valid PDF' }])
 

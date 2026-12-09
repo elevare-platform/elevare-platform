@@ -92,12 +92,13 @@ class HandUpload(TalentPoolService):
     def __init__(self, db_session):
         stub = SimpleNamespace()
         stub.fingerprint = lambda file, filename: CVParsingService.fingerprint(stub, file, filename)
+        stub.identify = CVParsingService.identify
         self.staged = []
 
-        async def stage_cv(uploaded_by, file, filename, cv_text_hash):
+        async def stage_cv(uploaded_by, file, filename, cv_text_hash, *, contact_email=None):
             submission = ParsedCVSubmission(
                 filename=filename, uploaded_by=uploaded_by.id,
-                cv_text_hash=cv_text_hash, parse_status=PENDING,
+                cv_text_hash=cv_text_hash, parse_status=PENDING, contact_email=contact_email,
             )
             db_session.add(submission)
             await db_session.flush()

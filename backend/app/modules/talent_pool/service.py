@@ -12,6 +12,7 @@ from app.core.exceptions import (
     JobNotFoundError,
     PermissionDeniedException,
     PlanLimitReachedException,
+    PlatformError,
     ProfileNotFoundException,
     SubmissionNotFound,
     ValidationException,
@@ -194,11 +195,23 @@ async def get_top_matches_for_job(
 @dataclass
 class _Added:
     """What happened to one uploaded CV: ``queued`` (a new profile), ``duplicate`` (already in
-    the pool, nothing added) or ``attached`` (already in the pool without a job, now on this one)."""
+    the pool, nothing added), ``attached`` (already in the pool without a job, now on this one),
+    ``already_applied`` (the person applied for this job; nothing added) or ``registered`` (an
+    admin's upload of someone with their own account; nothing added, ``profile`` is their own
+    profile when they have one yet). See ``dedupe``."""
 
-    status: Literal["queued", "duplicate", "attached"]
-    profile: TalentPoolProfiles
+    status: Literal["queued", "duplicate", "attached", "already_applied", "registered"]
+    profile: TalentPoolProfiles | None
     submission_id: uuid.UUID | None
+
+
+ALREADY_APPLIED_MESSAGE = (
+    "This person has already applied for this job. Their application and its score are on the "
+    "job's applicants list."
+)
+REGISTERED_MESSAGE = (
+    "This person has their own candidate account, so their own profile is used instead of this CV."
+)
 
 
 class TalentPoolService:
@@ -275,7 +288,10 @@ class TalentPoolService:
         """Submit a single CV into the talent pool and queue parsing/scoring.
 
         A CV that is already in the pool is not added again: the existing profile is
-        returned with ``already_in_pool`` set (see ``dedupe`` for the rule)."""
+        returned with ``already_in_pool`` set (see ``dedupe`` for the rule). A person who already
+        applied for the job, or (an admin's upload) has their own account and no profile yet, is
+        a 409 saying so."""
+        await self._require_job_access(current_user, data.sourced_for_job_id)
         added = await self._add_cv(
             file,
             filename,
@@ -283,9 +299,27 @@ class TalentPoolService:
             current_user,
             await self._can_auto_score(current_user, data.sourced_for_job_id),
         )
+        if added.status == "already_applied":
+            raise PlatformError(ALREADY_APPLIED_MESSAGE, "ALREADY_APPLIED", 409)
+        if added.profile is None:
+            raise PlatformError(REGISTERED_MESSAGE, "CANDIDATE_REGISTERED", 409)
         response = TalentPoolProfileResponse.model_validate(added.profile)
-        response.already_in_pool = added.status == "duplicate"
+        response.already_in_pool = added.status in ("duplicate", "registered")
         return await self._enrich(added.profile, response)
+
+    async def _require_job_access(self, current_user: User, job_id: uuid.UUID | None) -> None:
+        """A CV can be uploaded only for a job of the uploader's own company (an admin: any job).
+        Without this an employer could put CVs on another company's job, and learn from the
+        "already applied" answer who applied to it. 404 either way, so a job id says nothing."""
+        if job_id is None:
+            return
+        from app.core.ownership import can_manage_job
+
+        job = await JobRepository(self._db).get_by_id(job_id)
+        if job is None or (
+            current_user.role != UserRole.ADMIN.value and not can_manage_job(current_user, job)
+        ):
+            raise JobNotFoundError()
 
     async def _add_cv(
         self,
@@ -302,12 +336,31 @@ class TalentPoolService:
         a submission with no profile behind it), under a lock on the CV's content, and the
         submission and profile are made in one transaction, so two uploads of the same CV at
         the same moment find each other's work instead of both adding it."""
-        cv_hash = self._cv_service.fingerprint(file, filename)
+        cv_hash, email = self._cv_service.identify(file, filename)
         is_admin = current_user.role == UserRole.ADMIN.value
+        job_id = data.sourced_for_job_id
 
         await dedupe.lock_cv(self._db, cv_hash)
-        found = await dedupe.find_in_scope(self._db, cv_hash, current_user.id, is_admin)
-        decision = dedupe.decide(found, data.sourced_for_job_id, current_user.id)
+        if email:
+            await dedupe.lock_person(self._db, email)
+
+        # The same person, before the same file (dedupe): nothing is read or paid for them.
+        if job_id is not None:
+            people = await dedupe.candidate_accounts(self._db, email, cv_hash, active_only=False)
+            if await dedupe.application_for(self._db, job_id, people):
+                await self._db.commit()  # nothing changed; ends the transaction and the locks
+                return _Added("already_applied", None, None)
+        if is_admin:
+            people = await dedupe.candidate_accounts(self._db, email, cv_hash, active_only=True)
+            if people:
+                own = await dedupe.own_pool_profile(self._db, people)
+                await self._db.commit()
+                return _Added("registered", own, None)
+
+        found = await dedupe.find_in_scope(
+            self._db, cv_hash, current_user.id, is_admin, email=email
+        )
+        decision = dedupe.decide(found, job_id, current_user.id)
 
         if decision.action == "duplicate":
             await self._db.commit()  # nothing changed; this ends the transaction and the lock
@@ -324,7 +377,7 @@ class TalentPoolService:
             return _Added("attached", profile, None)
 
         staged = await self._cv_service.stage_cv(
-            current_user, file, filename, cv_hash
+            current_user, file, filename, cv_hash, contact_email=email
         )
         profile = await self._repo.create(
             {
@@ -350,6 +403,7 @@ class TalentPoolService:
         current_user: User,
     ) -> list[dict]:
         """Upload multiple CVs in one request. Returns per-file status."""
+        await self._require_job_access(current_user, data.sourced_for_job_id)
         can_auto_score = await self._can_auto_score(current_user, data.sourced_for_job_id)
         results = []
         for file_bytes, filename in files:
@@ -357,6 +411,21 @@ class TalentPoolService:
                 added = await self._add_cv(
                     file_bytes, filename, data, current_user, can_auto_score
                 )
+                if added.status in ("already_applied", "registered"):
+                    # Nothing added; ``error`` carries the sentence the screen shows.
+                    results.append(
+                        {
+                            "filename": filename,
+                            "status": added.status,
+                            "profile_id": str(added.profile.id) if added.profile else None,
+                            "submission_id": None,
+                            "linked_job_id": None,
+                            "error": ALREADY_APPLIED_MESSAGE
+                            if added.status == "already_applied"
+                            else REGISTERED_MESSAGE,
+                        }
+                    )
+                    continue
                 results.append(
                     {
                         "filename": filename,
