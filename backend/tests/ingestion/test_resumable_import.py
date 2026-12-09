@@ -123,6 +123,7 @@ async def test_run_checkpoints_and_requeues_before_hard_time_limit(
     run = await _make_run(db_session, integration.id)
 
     adapter = AsyncMock()
+    adapter.get_current_history_id.return_value = "cursor-0"
     adapter.list_messages.return_value = (["m1"], "next-page-token")
     adapter.get_message.side_effect = lambda mid: _no_attachment_message(mid)
 

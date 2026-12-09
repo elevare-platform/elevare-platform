@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.storage import StorageService
+from app.modules.ingestion.adapters.base import MailLoginError
 from app.modules.ingestion.adapters.gmail import GmailAdapter
 from app.modules.ingestion.adapters.gmail import build_auth_url as gmail_build_auth_url
 from app.modules.ingestion.adapters.gmail import (
@@ -44,6 +45,29 @@ from app.modules.ingestion.models import IngestionImportRun, MailIntegration
 from app.modules.ingestion.repository import IngestionRepository
 
 logger = logging.getLogger(__name__)
+
+_NO_SAVED_LOGIN = "There is no saved login for this mailbox. Reconnect the mailbox."
+
+# Connecting a mailbox: the "state" sent to Google or Zoho is a random value kept here for ten
+# minutes, pointing at the admin who asked. The callback accepts only a value it finds, once.
+# It used to be the admin's own id plus a random part that was never checked, so anyone who
+# knew an admin's id could attach their own mailbox to that admin.
+_OAUTH_STATE_KEY = "mail_oauth_state:{}"
+_OAUTH_STATE_SECONDS = 10 * 60
+
+
+async def issue_oauth_state(redis, user_id: uuid.UUID) -> str:
+    state = secrets.token_urlsafe(32)
+    await redis.setex(_OAUTH_STATE_KEY.format(state), _OAUTH_STATE_SECONDS, str(user_id))
+    return state
+
+
+async def claim_oauth_state(redis, state: str) -> uuid.UUID | None:
+    """The admin a callback's state was issued to, or None if it is unknown, expired or used."""
+    value = await redis.getdel(_OAUTH_STATE_KEY.format(state))
+    if value is None:
+        return None
+    return uuid.UUID(value.decode() if isinstance(value, bytes) else value)
 
 
 def _get_fernet() -> Fernet:
@@ -90,12 +114,11 @@ class IngestionService:
     # OAuth — Gmail
     # ------------------------------------------------------------------ #
 
-    def get_gmail_auth_url(self, user_id: uuid.UUID) -> str:
-        """Build and return the Google OAuth2 authorisation URL."""
+    def get_gmail_auth_url(self, state: str) -> str:
+        """Build and return the Google OAuth2 authorisation URL (state: issue_oauth_state)."""
         if not settings.gmail_client_id:
             raise RuntimeError("GMAIL_CLIENT_ID is not configured")
 
-        state = f"{user_id}:{secrets.token_urlsafe(16)}"
         return gmail_build_auth_url(
             client_id=settings.gmail_client_id,
             redirect_uri=settings.gmail_redirect_uri,
@@ -160,12 +183,11 @@ class IngestionService:
     # OAuth — Zoho
     # ------------------------------------------------------------------ #
 
-    def get_zoho_auth_url(self, user_id: uuid.UUID) -> str:
-        """Build and return the Zoho OAuth2 authorisation URL."""
+    def get_zoho_auth_url(self, state: str) -> str:
+        """Build and return the Zoho OAuth2 authorisation URL (state: issue_oauth_state)."""
         if not settings.zoho_client_id:
             raise RuntimeError("ZOHO_CLIENT_ID is not configured")
 
-        state = f"{user_id}:{secrets.token_urlsafe(16)}"
         return zoho_build_auth_url(
             client_id=settings.zoho_client_id,
             redirect_uri=settings.zoho_redirect_uri,
@@ -338,9 +360,7 @@ class IngestionService:
         """
         if self._token_needs_refresh(integration):
             if not integration.encrypted_refresh_token:
-                raise ValueError(
-                    f"Integration {integration.id} has no refresh token — user must reconnect"
-                )
+                raise MailLoginError(_NO_SAVED_LOGIN, permanent=True)
             access_token = await self._refresh_token(integration)
         else:
             access_token = decrypt_token(integration.encrypted_access_token)
@@ -421,9 +441,7 @@ class IngestionService:
         if not integration or not self._token_needs_refresh(integration):
             return
         if not integration.encrypted_refresh_token:
-            raise ValueError(
-                f"Integration {integration.id} has no refresh token — user must reconnect"
-            )
+            raise MailLoginError(_NO_SAVED_LOGIN, permanent=True)
         new_access_token = await self._refresh_token(integration)
         adapter.set_access_token(new_access_token)
 
@@ -435,10 +453,10 @@ class IngestionService:
         self,
         integration_id: uuid.UUID,
         requesting_user_id: uuid.UUID,
-        query_filter: str | None = None,
-        sourced_for_job_id: uuid.UUID | None = None,
     ) -> IngestionImportRun:
         """Create an import run record and queue the Celery task.
+
+        The import brings every CV in the mailbox into the talent pool, with no job.
 
         Returns immediately — the actual import runs in the background.
         Rejects if there's already a RUNNING or PENDING run for this integration.
@@ -508,19 +526,14 @@ class IngestionService:
                     status_code=409,
                 )
 
-        default_query = query_filter or "has:attachment"
         run = await self._repo.create_import_run(
             integration_id=integration_id,
-            query_filter=default_query,
+            query_filter="has:attachment",
         )
         await self._db.commit()
 
         # Fire Celery task — passes IDs as strings (Celery JSON serialisation)
-        run_historical_import_task.delay(
-            str(run.id),
-            str(integration_id),
-            str(sourced_for_job_id) if sourced_for_job_id else None,
-        )
+        run_historical_import_task.delay(str(run.id), str(integration_id))
 
         logger.info(
             "Historical import triggered for integration %s, run %s",

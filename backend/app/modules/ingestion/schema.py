@@ -53,24 +53,12 @@ class IntegrationResponse(BaseModel):
 
 
 class TriggerImportRequest(BaseModel):
-    """Optional body for POST /import/trigger."""
+    """Optional body for POST /integrations/{id}/import. Both fields are ignored.
 
-    query_filter: str | None = Field(
-        default=None,
-        description=(
-            "Search query to scope the import, in Gmail search syntax "
-            "(also used as-is against Zoho Mail — the two share operator "
-            "names for has:/subject:/from:/after:/before:, though date "
-            "format differs: Gmail wants YYYY/MM/DD, Zoho wants YYYY-MM-DD). "
-            "Defaults to: has:attachment (all emails with attachments)."
-        ),
-        examples=["has:attachment after:2022/01/01"],
-    )
-    sourced_for_job_id: uuid.UUID | None = Field(
-        default=None,
-        description=(
-            "Optional job ID to score imported CVs against. "
-            "If provided, imported candidates are added to that job's talent pool and scored. "
-            "If omitted, CVs are parsed and added to the general talent pool unscored."
-        ),
-    )
+    An import always brings in the whole mailbox with no job. Choosing a job used to put
+    every CV in the mailbox on that job and pay to score each one. The fields are still
+    accepted so a page loaded before this change keeps working.
+    """
+
+    query_filter: str | None = Field(default=None, deprecated=True)
+    sourced_for_job_id: uuid.UUID | None = Field(default=None, deprecated=True)

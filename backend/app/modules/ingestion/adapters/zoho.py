@@ -29,7 +29,12 @@ from datetime import UTC, datetime
 
 import httpx
 
-from app.modules.ingestion.adapters.base import MailAdapter, MailAttachment, MailMessage
+from app.modules.ingestion.adapters.base import (
+    MailAdapter,
+    MailAttachment,
+    MailLoginError,
+    MailMessage,
+)
 from app.modules.ingestion.attachment_filter import attachment_would_pass
 
 logger = logging.getLogger(__name__)
@@ -64,6 +69,28 @@ def build_auth_url(
     return f"{accounts_url}{_AUTH_PATH}?{query}"
 
 
+# Zoho's answers that mean the saved login is no longer any good. Anything else (such as
+# "Access Denied" after too many token requests) can pass by itself.
+_PERMANENT_LOGIN_ERRORS = {"invalid_code", "invalid_client", "invalid_client_secret"}
+
+
+def _token_data(resp: httpx.Response) -> dict:
+    """The token reply, checked: Zoho reports a refused login as a 200 with an "error"."""
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("access_token"):
+        return data
+    error = str(data.get("error") or "no reason given")
+    if error in _PERMANENT_LOGIN_ERRORS:
+        raise MailLoginError(
+            f"Zoho no longer accepts the saved login ({error}). Reconnect the mailbox.",
+            permanent=True,
+        )
+    raise MailLoginError(
+        f"Zoho refused the login for now ({error}). Try again later.", permanent=False
+    )
+
+
 async def exchange_code_for_tokens(
     code: str,
     client_id: str,
@@ -83,8 +110,7 @@ async def exchange_code_for_tokens(
                 "grant_type": "authorization_code",
             },
         )
-        resp.raise_for_status()
-        return resp.json()
+        return _token_data(resp)
 
 
 async def refresh_access_token(
@@ -104,8 +130,7 @@ async def refresh_access_token(
                 "grant_type": "refresh_token",
             },
         )
-        resp.raise_for_status()
-        return resp.json()
+        return _token_data(resp)
 
 
 def _extract_email_address(sender: str) -> str:

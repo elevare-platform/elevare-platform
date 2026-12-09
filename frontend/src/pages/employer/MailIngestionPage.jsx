@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
-  Mail, X, RefreshCw, ChevronDown, CheckCircle2,
-  AlertCircle, Inbox, Trash2, Zap, Upload, ArrowRight
+  Mail, X, RefreshCw, CheckCircle2,
+  AlertCircle, Inbox, Trash2, Upload, ArrowRight
 } from 'lucide-react'
 import Navbar from '@/components/layout/Navbar'
 import Footer from '@/components/layout/Footer'
@@ -72,48 +72,37 @@ function relativeTime(isoString) {
   return `${Math.round(hours / 24)}d ago`
 }
 
-// Builds the mailbox search query automatically - the field is read-only
-// in the UI (most users aren't going to hand-write search syntax), so this
-// is the only place a query gets constructed.
-//
-// Deliberately just `has:attachment "<title>"` rather than an explicit
-// `subject:"x" OR "x"`-  a bare quoted phrase already matches subject AND
-// body on both Gmail and Zoho, and their boolean-grouping syntax diverges
-// enough (Gmail: space/OR/parens, Zoho: "::"/"||") that building a single
-// query string valid on both providers is risky. This form is confirmed
-// working against live Gmail and Zoho search.
-function buildQueryFilter(jobTitle) {
-  if (!jobTitle) return 'has:attachment'
-  const escaped = jobTitle.replace(/"/g, '')
-  return `has:attachment "${escaped}"`
-}
-
 // ─── ImportRunCard ────────────────────────────────────────────────────────────
 
-function ImportRunCard({ integrationId, initialRunId, onComplete }) {
+// Follows one run until it ends, then calls onFinished once with how it ended.
+function ImportRunCard({ integrationId, runId, onFinished }) {
   const [run, setRun] = useState(null)
-  const timerRef = useRef(null)
-
-  const fetchRun = useCallback(async () => {
-    if (!initialRunId || !integrationId) return
-    try {
-      const { data } = await api.get(`/api/v1/ingestion/integrations/${integrationId}/runs/${initialRunId}`)
-      setRun(data)
-      if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(data.status)) {
-        clearInterval(timerRef.current)
-        if (onComplete) onComplete()
-      }
-    } catch (err) {
-      // Ignore poll errors
-    }
-  }, [integrationId, initialRunId, onComplete])
+  // Kept in a ref: the parent passes a new function on every render, and having
+  // the polling depend on it restarted the polling each time, even after the end.
+  const onFinishedRef = useRef(onFinished)
+  useEffect(() => { onFinishedRef.current = onFinished })
 
   useEffect(() => {
-    if (!initialRunId) return
-    fetchRun()
-    timerRef.current = setInterval(fetchRun, 2500)
-    return () => clearInterval(timerRef.current)
-  }, [initialRunId, fetchRun])
+    if (!runId || !integrationId) return
+    let stopped = false
+    let timer = null
+    const poll = async () => {
+      try {
+        const { data } = await api.get(`/api/v1/ingestion/integrations/${integrationId}/runs/${runId}`)
+        if (stopped) return
+        setRun(data)
+        if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(data.status)) {
+          onFinishedRef.current?.(data.status)
+          return
+        }
+      } catch {
+        // A missed poll is harmless: the next one catches up
+      }
+      if (!stopped) timer = setTimeout(poll, 2500)
+    }
+    poll()
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [integrationId, runId])
 
   if (!run) return null
 
@@ -185,17 +174,12 @@ function ImportRunCard({ integrationId, initialRunId, onComplete }) {
 
 // ─── TriggerImportModal (Drawer) ──────────────────────────────────────────────
 
-function TriggerImportModal({ open, onClose, integration, initialRun, jobs, onViewTalentPool, onRunFinished }) {
-  const [jobId, setJobId] = useState('')
+// `show` is the page's own toast: a second useToast() here had no container on
+// the page, so its messages were never seen.
+function TriggerImportModal({ open, onClose, integration, initialRun, show, onViewTalentPool, onRunChanged }) {
   const [submitting, setSubmitting] = useState(false)
   const [runId, setRunId] = useState(null)
-  const [completed, setCompleted] = useState(false)
-  const { show } = useToast()
-
-  // The query field is read-only and always derived from the selected job
-  //-  never hand-typed - so it's a plain computed value, not state.
-  const jobTitle = (jobs ?? []).find(j => j.id === jobId)?.title
-  const queryFilter = buildQueryFilter(jobTitle)
+  const [endStatus, setEndStatus] = useState(null) // null while running, then how it ended
 
   // Reopening on an integration with an active run (e.g. after navigating
   // away and back) should show live progress immediately, not the "start
@@ -208,25 +192,24 @@ function TriggerImportModal({ open, onClose, integration, initialRun, jobs, onVi
   }, [open, initialRun])
 
   const reset = () => {
-    setJobId('')
     setRunId(null)
-    setCompleted(false)
+    setEndStatus(null)
   }
 
   const handleSubmit = async () => {
     if (!integration) return
     setSubmitting(true)
     try {
-      const payload = {}
-      if (queryFilter) payload.query_filter = queryFilter
-      if (jobId) payload.sourced_for_job_id = jobId
-      const { data } = await api.post(`/api/v1/ingestion/integrations/${integration.id}/import`, payload)
+      const { data } = await api.post(`/api/v1/ingestion/integrations/${integration.id}/import`, {})
       setRunId(data.id)
       show('Import started', 'success')
     } catch (err) {
-      show(err.response?.data?.detail || 'Failed to start import', 'error')
+      show(err.response?.data?.message || 'Failed to start import', 'error')
     } finally {
       setSubmitting(false)
+      // Started, or refused because one is already running: either way the
+      // page needs the current run, so reopening this panel shows it.
+      onRunChanged()
     }
   }
 
@@ -243,7 +226,7 @@ function TriggerImportModal({ open, onClose, integration, initialRun, jobs, onVi
         <div className="flex items-center justify-between px-6 py-5 border-b border-border">
           <div>
             <h2 className="font-semibold text-text text-base">Import CVs</h2>
-            <p className="text-xs text-text-muted mt-0.5">From {integration?.email_address}</p>
+            <p className="text-xs text-text-muted mt-0.5">From {(integration?.email_address || '').split('|')[0]}</p>
           </div>
           <button onClick={() => { reset(); onClose() }} className="p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface-muted transition-colors">
             <X size={18} />
@@ -269,65 +252,47 @@ function TriggerImportModal({ open, onClose, integration, initialRun, jobs, onVi
           )}
 
           {!runId && (
-            <>
-              <div>
-                <label className="text-xs font-medium text-text-muted uppercase tracking-wide mb-2 block">
-                  Score against job <span className="normal-case font-normal">(optional)</span>
-                </label>
-                <div className="relative">
-                  <select value={jobId} onChange={e => setJobId(e.target.value)}
-                    className="w-full text-sm rounded-lg border border-border px-3 py-2.5 pr-8 appearance-none focus:outline-none focus:ring-2 focus:ring-brand-blue bg-white">
-                    <option value="">No job (add to pipeline only)</option>
-                    {(jobs ?? []).map(j => <option key={j.id} value={j.id}>{j.title}</option>)}
-                  </select>
-                  <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-text-muted" />
-                </div>
-                {jobId && (
-                  <p className="text-xs text-green-600 mt-1.5 flex items-center gap-1">
-                    <Zap size={11} /> Scoring runs automatically after parsing
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <label className="text-xs font-medium text-text-muted uppercase tracking-wide mb-2 block">
-                  Search query
-                </label>
-                <input
-                  value={queryFilter}
-                  readOnly
-                  aria-readonly="true"
-                  title="Set automatically from the job you selected above"
-                  className="w-full text-sm rounded-lg border border-border px-3 py-2.5 bg-surface-muted text-text-muted cursor-not-allowed focus:outline-none"
-                />
-                <p className="text-xs text-text-muted mt-1.5">
-                  {jobId
-                    ? 'Set automatically. Only emails with attachments mentioning this job title are imported.'
-                    : 'All emails with attachments are imported. Pick a job above to narrow this down.'}
-                </p>
-              </div>
-            </>
+            <div className="text-sm text-text-muted space-y-2">
+              <p>
+                Every CV in this mailbox is added to the Talent Pool. CVs already there are skipped.
+              </p>
+              <p>
+                A large mailbox can take several hours. New emails are then checked every 15 minutes.
+              </p>
+            </div>
           )}
 
           {runId && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-sm font-semibold text-text">
-                <RefreshCw size={14} className="text-brand-blue animate-spin" /> Import running in background
-              </div>
+              {!endStatus && (
+                <div className="flex items-center gap-2 text-sm font-semibold text-text">
+                  <RefreshCw size={14} className="text-brand-blue animate-spin" /> Import running in background
+                </div>
+              )}
               <ImportRunCard
                 integrationId={integration?.id}
-                initialRunId={runId}
-                onComplete={() => { setCompleted(true); onRunFinished?.() }}
+                runId={runId}
+                onFinished={(status) => { setEndStatus(status); onRunChanged() }}
               />
 
-              {/* CTA shown once import reaches COMPLETED */}
-              {completed && (
+              {endStatus && endStatus !== 'COMPLETED' && (
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 space-y-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-red-800">
+                    <AlertCircle size={16} className="text-red-600" /> Import did not finish
+                  </div>
+                  <p className="text-xs text-red-700">
+                    CVs brought in before it stopped are in your Talent Pool. Starting the import again skips them.
+                  </p>
+                </div>
+              )}
+
+              {endStatus === 'COMPLETED' && (
                 <div className="rounded-xl border border-green-200 bg-green-50 p-4 space-y-3">
                   <div className="flex items-center gap-2 text-sm font-semibold text-green-800">
                     <CheckCircle2 size={16} className="text-green-600" /> Import complete
                   </div>
                   <p className="text-xs text-green-700">
-                    Parsed CVs are now in your Talent Pool. Parsing and scoring continue in the background.
+                    The CVs are in your Talent Pool. Reading them continues in the background.
                   </p>
                   <button
                     onClick={() => { reset(); onClose(); onViewTalentPool() }}
@@ -348,7 +313,7 @@ function TriggerImportModal({ open, onClose, integration, initialRun, jobs, onVi
             </Button>
           ) : (
             <Button onClick={() => { reset(); onClose() }} variant="outline" className="w-full" size="lg">
-              Run in background
+              {endStatus ? 'Close' : 'Run in background'}
             </Button>
           )}
         </div>
@@ -542,39 +507,34 @@ export default function MailIngestionPage() {
   const navigate = useNavigate()
   const [integrations, setIntegrations] = useState([])
   const [loading, setLoading] = useState(true)
-  const [jobs, setJobs] = useState([])
+  const [loadFailed, setLoadFailed] = useState(false)
   const [connecting, setConnecting] = useState(null) // null | 'gmail' | 'zoho'
   const { show, ToastContainer } = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
 
   const [drawerOpen, setDrawerOpen] = useState(false)
-  const [selectedIntegration, setSelectedIntegration] = useState(null)
+  // The id, not the object: a copy taken when the panel opened went stale as
+  // soon as a run started.
+  const [selectedId, setSelectedId] = useState(null)
+  const selectedIntegration = integrations.find(i => i.id === selectedId) ?? null
   const [disconnectTarget, setDisconnectTarget] = useState(null)
 
   const loadIntegrations = useCallback(async () => {
     try {
       const { data } = await api.get('/api/v1/ingestion/integrations')
       setIntegrations(data)
+      setLoadFailed(false)
     } catch {
-      // silently fail - user will see empty state
+      // Only shown when there is nothing on screen yet; a missed refresh is harmless
+      setLoadFailed(true)
     } finally {
       setLoading(false)
     }
   }, [])  // no deps - setIntegrations is stable
 
-  const loadJobs = useCallback(async () => {
-    try {
-      const { data } = await api.get('/api/v1/jobs?employer=true')
-      setJobs(data.items ?? [])
-    } catch {
-      // jobs are optional
-    }
-  }, [])
-
   useEffect(() => {
     loadIntegrations()
-    loadJobs()
-  }, [loadIntegrations, loadJobs])
+  }, [loadIntegrations])
 
   // Keep the grid cards' progress numbers live while an import is running —
   // loadIntegrations() otherwise only ever runs once on mount, so a card's
@@ -639,7 +599,7 @@ export default function MailIngestionPage() {
   }, [])
 
   const handleImportClick = (integration) => {
-    setSelectedIntegration(integration)
+    setSelectedId(integration.id)
     setDrawerOpen(true)
   }
 
@@ -689,6 +649,11 @@ export default function MailIngestionPage() {
             <div className="flex justify-center py-10">
               <RefreshCw className="animate-spin text-brand-blue" />
             </div>
+          ) : integrations.length === 0 && loadFailed ? (
+            <div role="alert" className="bg-white rounded-2xl border border-border py-16 px-4 text-center space-y-4">
+              <p className="text-sm text-text-muted">Your mailboxes could not be loaded.</p>
+              <Button onClick={loadIntegrations} variant="outline" size="sm">Try again</Button>
+            </div>
           ) : integrations.length === 0 ? (
             <div className="bg-white rounded-2xl border border-border">
               <EmptyState onConnect={handleConnect} />
@@ -710,11 +675,11 @@ export default function MailIngestionPage() {
       
       <TriggerImportModal
         open={drawerOpen}
-        onClose={() => { setDrawerOpen(false); setSelectedIntegration(null) }}
+        onClose={() => { setDrawerOpen(false); setSelectedId(null) }}
         integration={selectedIntegration}
         initialRun={selectedIntegration?.latest_run}
-        jobs={jobs}
-        onRunFinished={loadIntegrations}
+        show={show}
+        onRunChanged={loadIntegrations}
         onViewTalentPool={() => navigate(
           `/employer/talent-pool?source=${selectedIntegration?.provider === 'ZOHO' ? 'zoho_import' : 'gmail_import'}`
         )}
