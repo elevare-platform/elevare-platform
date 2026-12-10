@@ -108,6 +108,11 @@ celery.conf.update(
             "schedule": 60 * 60,  # every hour — backstop, not the primary trigger
             "options": {"expires": 60 * 55},
         },
+        "backfill-missing-talent-pool-embeddings": {
+            "task": "app.modules.ai.tasks.backfill_missing_talent_pool_embeddings_task",
+            "schedule": 60 * 60,  # every hour — backstop; never queues a paid score
+            "options": {"expires": 60 * 55},
+        },
         "sync-all-mailboxes": {
             "task": "app.modules.ingestion.tasks.sync_all_mailboxes_task",
             "schedule": 60 * 15,  # every 15 minutes
