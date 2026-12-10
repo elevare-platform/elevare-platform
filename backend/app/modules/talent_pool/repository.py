@@ -234,26 +234,29 @@ class TalentPoolRepository:
         result = await self._db.execute(stmt)
         return list(result.scalars().all())
 
-    async def find_matches_for_job(
+    async def measure_matches_for_job(
         self,
         job_embedding: list[float],
         employer_id: uuid.UUID,
         exclude_user_ids: list[uuid.UUID],
-        limit: int = 20,
-    ) -> list[tuple[TalentPoolProfiles, float]]:
-        """Return talent pool profiles ranked by embedding similarity to a job.
+    ) -> list[tuple[uuid.UUID, float, list[str]]]:
+        """Every talent pool profile that may match this job, as (id, distance, skills).
+
+        EXACT: every row is measured. It used to be an ``ORDER BY distance LIMIT`` on the
+        approximate vector index (ivfflat), which looks at only part of the table; with the
+        filters applied after it, a pool of thousands gave a handful of matches on production
+        (2026-12-10, docs/09_PROGRESS.md). Only small columns are read, so this stays fast;
+        ``load_for_matches`` then loads the few that are shown.
 
         Covers both sourced profiles (no candidate_profile_id) and self-registered
         candidates. cv_sharing_consent is only checked for self-registered candidates.
-        Profiles whose linked candidate user has already applied are excluded.
+        Profiles whose linked candidate user has already applied are excluded. ``skills`` are
+        the candidate's own when they have a profile, else the ones read from the CV (the same
+        rule as ``resolve_match_display_fields``).
         """
-        from sqlalchemy.orm import selectinload
-
         from app.modules.ai.enums import CVParsingStatus
         from app.modules.ai.models import ParsedCVSubmission
         from app.modules.candidates.models import CandidateProfile
-
-        await self._db.execute(text("SET ivfflat.probes = 10"))
 
         distance = TalentPoolProfiles.profile_embedding.cosine_distance(job_embedding)
 
@@ -269,7 +272,12 @@ class TalentPoolRepository:
         )
 
         stmt = (
-            select(TalentPoolProfiles, distance.label("distance"))
+            select(
+                TalentPoolProfiles.id,
+                distance.label("distance"),
+                CandidateProfile.skills,
+                ParsedCVSubmission.parsed_data["skills"],
+            )
             .outerjoin(
                 CandidateProfile,
                 TalentPoolProfiles.candidate_profile_id == CandidateProfile.id,
@@ -306,12 +314,6 @@ class TalentPoolRepository:
                     ),
                 )
             )
-            .options(
-                selectinload(TalentPoolProfiles.parsed_submission),
-                selectinload(TalentPoolProfiles.candidate_profile).selectinload(
-                    CandidateProfile.user
-                ),
-            )
         )
 
         if exclude_user_ids:
@@ -322,10 +324,33 @@ class TalentPoolRepository:
                 )
             )
 
-        stmt = stmt.order_by(distance.asc()).limit(limit)
-
         result = await self._db.execute(stmt)
-        return [(row[0], row[1]) for row in result.all()]
+        rows = []
+        for profile_id, dist, own_skills, cv_skills in result.all():
+            skills = own_skills or (cv_skills if isinstance(cv_skills, list) else [])
+            rows.append((profile_id, dist, [s for s in skills if isinstance(s, str)]))
+        return rows
+
+    async def load_for_matches(self, ids: list[uuid.UUID]) -> dict[uuid.UUID, TalentPoolProfiles]:
+        """The profiles ``measure_matches_for_job`` picked, with what the match cards show."""
+        from sqlalchemy.orm import defer, selectinload
+
+        from app.modules.candidates.models import CandidateProfile
+
+        if not ids:
+            return {}
+        result = await self._db.execute(
+            select(TalentPoolProfiles)
+            .where(TalentPoolProfiles.id.in_(ids))
+            .options(
+                defer(TalentPoolProfiles.profile_embedding),
+                selectinload(TalentPoolProfiles.parsed_submission),
+                selectinload(TalentPoolProfiles.candidate_profile).selectinload(
+                    CandidateProfile.user
+                ),
+            )
+        )
+        return {profile.id: profile for profile in result.scalars()}
 
     async def find_candidates_for_search(
         self,
@@ -336,7 +361,7 @@ class TalentPoolRepository:
         """Return talent pool profiles for employer-facing candidate search.
 
         This is the same table and the same visibility/ownership rule as
-        ``find_matches_for_job`` — covers both self-registered candidates and
+        ``measure_matches_for_job`` — covers both self-registered candidates and
         employer-sourced CVs — just entered from a free-text/filter search
         instead of a specific job. Unlike job matching, ``query_embedding``
         is optional: with no free-text query there's nothing to rank by
@@ -378,7 +403,7 @@ class TalentPoolRepository:
                 ParsedCVSubmission,
                 TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
             )
-            # Same visibility + ownership rule as find_matches_for_job:
+            # Same visibility + ownership rule as measure_matches_for_job:
             # - Self-registered: require cv_sharing_consent
             # - Sourced: only added-by-this-employer or an admin, and parsed cleanly
             .where(

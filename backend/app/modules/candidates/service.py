@@ -212,7 +212,7 @@ class CandidateService:
 
         Queries ``TalentPoolProfiles`` — the same table and the same
         visibility/ownership rule ``talent_pool`` uses for job-to-candidate
-        matching (see ``find_matches_for_job`` /
+        matching (see ``measure_matches_for_job`` /
         ``TalentPoolRepository.find_candidates_for_search``), entered from a
         free-text/filter search instead of a job. This covers BOTH
         self-registered candidates (with a linked CandidateProfile) and

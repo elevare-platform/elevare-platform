@@ -126,7 +126,7 @@ class IntroductionService:
 
         # Ownership determines who this request routes to. Mirrors the
         # `ownership` field computed in talent_pool/service.py:get_job_matches
-        # and the isolation gate in find_matches_for_job — self-registered
+        # and the isolation gate in measure_matches_for_job — self-registered
         # candidates are emailed directly (already consented); own-sourced
         # profiles don't belong in this credit-gated flow at all (use the
         # free notify_own_sourced action instead); admin-sourced profiles
@@ -150,7 +150,7 @@ class IntroductionService:
             recipient_email = profile.added_by_user.email
         else:
             # Not self-registered, not owned by this employer, not admin-sourced —
-            # the isolation gate in find_matches_for_job should never surface
+            # the isolation gate in measure_matches_for_job should never surface
             # this profile to this employer in the first place.
             raise PermissionDeniedException("You do not have access to this candidate")
 
