@@ -1753,7 +1753,7 @@ async def _generate_talent_pool_embedding_async(profile_id_str: str) -> None:
             if submission.parse_status != CVParsingStatus.COMPLETED.value:
                 # FLAGGED (low confidence / non-English / scanned-OCR) or
                 # FAILED — don't spend an embedding call on a document that
-                # may not even be a real CV. find_matches_for_job also
+                # may not even be a real CV. measure_matches_for_job also
                 # excludes these at query time; this just stops generating
                 # them in the first place.
                 logger.info(

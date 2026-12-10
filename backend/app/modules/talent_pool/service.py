@@ -47,19 +47,6 @@ logger = logging.getLogger(__name__)
 # Uploading past this point still works; paging/viewing past it doesn't.
 STARTER_TALENT_POOL_VISIBLE_LIMIT = 5
 
-# Below this blended score, a match is hidden rather than shown at a
-# technically-top-N-but-obviously-irrelevant percentage. Initial estimate —
-# tune after observing real score distributions post-launch.
-_MIN_SIMILARITY_SCORE = 40
-
-# How many candidates over the requested limit to pull by raw embedding
-# distance before re-ranking by the blended (embedding + skill-overlap)
-# score. Needed because skill overlap can promote a candidate who wasn't
-# in the top-N by embedding distance alone — over-fetch so re-ranking can
-# actually change who shows up, not just the displayed number.
-_MATCH_OVERFETCH_MULTIPLIER = 4
-_MATCH_OVERFETCH_CAP = 100
-
 
 async def resolve_match_display_fields(
     db: AsyncSession,
@@ -154,11 +141,13 @@ async def get_top_matches_for_job(
     limit: int = 20,
     exclude_user_ids: list[uuid.UUID] | None = None,
 ) -> list[tuple[TalentPoolProfiles, int, list[str]]]:
-    """Return the top N talent pool profiles for a job using the full blended scoring.
+    """Return the top N talent pool profiles for a job: embedding closeness times the skill
+    overlap, best first. The Celery task and the API endpoint share it, so they always agree.
 
-    Replicates the exact logic from get_job_matches (overfetch → embedding score
-    * skill modulator → floor filter → re-rank) so the Celery task and the API
-    endpoint always agree on which profiles are top matches.
+    Every profile that may match is measured (``measure_matches_for_job``, exact), and there is
+    no floor: skills only ORDER the list. Before 2026-12-10 an approximate index search and a
+    floor of 40 (with a CV whose skills share none of the job's halved) left a handful of
+    matches out of thousands on production.
 
     Returns list of (profile, final_score, matched_skills) sorted by final_score descending.
     matched_skills is the intersection of candidate skills and job.required_skills (max 3).
@@ -166,30 +155,31 @@ async def get_top_matches_for_job(
     from app.modules.ai.scoring_service import compute_skill_overlap_modulator
 
     repo = TalentPoolRepository(db)
-    fetch_limit = min(limit * _MATCH_OVERFETCH_MULTIPLIER, _MATCH_OVERFETCH_CAP)
-    matches = await repo.find_matches_for_job(
+    measured = await repo.measure_matches_for_job(
         job_embedding=job.job_embedding,
         employer_id=employer_id,
         exclude_user_ids=exclude_user_ids or [],
-        limit=fetch_limit,
     )
 
     job_skills_lower = {s.lower() for s in (job.required_skills or [])}
 
-    scored: list[tuple[TalentPoolProfiles, int, list[str]]] = []
-    for profile, distance in matches:
-        fields = await resolve_match_display_fields(db, profile, employer_id)
+    ranked: list[tuple[int, float, uuid.UUID, list[str]]] = []
+    for profile_id, distance, skills in measured:
         embedding_score = max(0, min(100, round((1 - distance) * 100)))
-        modulator = compute_skill_overlap_modulator(
-            fields["skills"], job.required_skills
-        )
+        modulator = compute_skill_overlap_modulator(skills, job.required_skills)
         final_score = max(0, min(100, round(embedding_score * modulator)))
-        if final_score >= _MIN_SIMILARITY_SCORE:
-            matched = [s for s in fields["skills"] if s.lower() in job_skills_lower][:3]
-            scored.append((profile, final_score, matched))
+        matched = [s for s in skills if s.lower() in job_skills_lower][:3]
+        ranked.append((final_score, distance, profile_id, matched))
+    # Best score first; between equals the closer one, then a fixed order.
+    ranked.sort(key=lambda row: (-row[0], row[1], str(row[2])))
+    ranked = ranked[:limit]
 
-    scored.sort(key=lambda x: x[1], reverse=True)
-    return scored[:limit]
+    profiles = await repo.load_for_matches([profile_id for _, _, profile_id, _ in ranked])
+    return [
+        (profiles[profile_id], score, matched)
+        for score, _, profile_id, matched in ranked
+        if profile_id in profiles
+    ]
 
 
 @dataclass
