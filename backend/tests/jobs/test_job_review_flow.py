@@ -132,6 +132,19 @@ async def test_a_job_an_admin_posts_waits_for_no_one(db_session):
 
 
 @pytest.mark.asyncio
+async def test_a_job_an_admin_posts_live_does_not_score_the_pool(db_session, monkeypatch):
+    """It overwrote the scores CVs held for their own jobs (decision of 2026-12-10)."""
+    queued = MagicMock()
+    monkeypatch.setattr(ai_tasks.score_job_against_talent_pool_task, "delay", queued)
+    admin = await _admin(db_session)
+
+    created = await JobService(db_session).create_job(_request(), employer=admin)
+
+    assert created.status == "ACTIVE"
+    queued.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_job_sent_back_for_review_tells_the_admins_again(db_session):
     employer = await _employer(db_session)
     admin = await _admin(db_session)

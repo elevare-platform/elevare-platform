@@ -114,10 +114,10 @@ class JobService:
 
         generate_job_embedding_task.delay(str(job.id))
 
-        if is_admin:
-            from app.modules.ai.tasks import score_job_against_talent_pool_task
-
-            score_job_against_talent_pool_task.delay(str(job.id))
+        # Publishing no longer scores the pool's 20 closest CVs against the job: a CV holds one
+        # job's score, so it overwrote the score CVs had on their own jobs, and spent up to 20
+        # paid scores a job nobody asked for. Pool CVs come in through "Shortlist from pool".
+        # It may come back once scores are kept per job (docs/08_DECISIONS.md, 2026-12-10).
 
         return JobResponse.from_job(job, include_interview_brief=True, include_contact_info=True)
 
@@ -202,11 +202,7 @@ class JobService:
             job.disabled_at = None
             job = await self._repo.set_status(job, JobStatus.ACTIVE)
             await self._db.commit()
-
-            from app.modules.ai.tasks import score_job_against_talent_pool_task
-
-            score_job_against_talent_pool_task.delay(str(job_id))
-
+            # No pool scoring on publish any more (see create_job).
             return JobResponse.from_job(job, include_interview_brief=True, include_contact_info=True)
         raise ValidationException("Job listing isn't approved yet")
 
