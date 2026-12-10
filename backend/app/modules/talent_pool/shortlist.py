@@ -52,10 +52,6 @@ STALE_AFTER = timedelta(minutes=15)
 # A task hands over to a fresh one well before the worker's 240 s soft limit (one scoring
 # call can take a while, and is started only while there is budget left).
 TASK_BUDGET_SECONDS = 120
-_OVERFETCH = 4
-_RANK_CAP = 2000
-# The same floor Talent Matches uses: below it a CV is not a real match.
-_MIN_MATCH = 40
 
 ACTIVE = ("queued", "running")
 SCOPE_OWN = "own"
@@ -177,18 +173,6 @@ def run_view(run: JobShortlistRun) -> dict:
 # --- Ranking ------------------------------------------------------------------------------------
 
 
-def _person_keys(submission: ParsedCVSubmission | None) -> set[str]:
-    """What identifies the person behind a CV: its email and its file (``dedupe``)."""
-    if submission is None:
-        return set()
-    keys = set()
-    if submission.contact_email:
-        keys.add(f"e:{submission.contact_email}")
-    if submission.cv_text_hash:
-        keys.add(f"h:{submission.cv_text_hash}")
-    return keys
-
-
 async def _taken_keys(db: AsyncSession, job_id: uuid.UUID) -> set[str]:
     """The people already in this job's pipeline, or already looked at for it by a shortlist
     (except those that could not be scored, which are tried again)."""
@@ -220,8 +204,16 @@ async def _taken_keys(db: AsyncSession, job_id: uuid.UUID) -> set[str]:
 async def rank(db: AsyncSession, job, scope: str, limit: int) -> list[tuple[TalentPoolProfiles, int]]:
     """The ``limit`` CVs in scope closest to the job, as (profile, match score), best first.
 
-    The same measure as Talent Matches (embedding closeness times the skill overlap), over
-    sourced CVs only: read cleanly, not archived, not someone's own account."""
+    The Talent Match measure (embedding closeness times the skill overlap), over sourced CVs
+    only: read cleanly, not archived, not someone's own account. Two differences from Talent
+    Matches, both found on production (2026-12-10, `09_PROGRESS.md`):
+
+    * EXACT: every CV in scope is measured. The vector index (ivfflat) looks at only part of
+      the table, and with the filters after it a 7,000-CV pool gave a handful of rows.
+    * NO FLOOR: skills only ORDER the list. A CV whose skills share none of the job's words is
+      halved, which with a floor of 40 threw out nearly the whole pool for a job with unusual
+      required skills. Who joins the job is decided by the paid score (``CUTOFF``), not here.
+    """
     from app.modules.ai.scoring_service import compute_skill_overlap_modulator
 
     taken = await _taken_keys(db, job.id)
@@ -234,12 +226,18 @@ async def rank(db: AsyncSession, job, scope: str, limit: int) -> list[tuple[Tale
         own = TalentPoolProfiles.added_by == job.employer_id
     in_scope = or_(own, uploader.role == UserRole.ADMIN.value) if scope == SCOPE_ALL else own
 
-    await db.execute(sa.text("SET LOCAL ivfflat.probes = 10"))
+    # No ORDER BY distance LIMIT, so the planner cannot use the approximate index: every row
+    # is measured. Only small columns are read (a few thousand rows, well under a second).
     distance = TalentPoolProfiles.profile_embedding.cosine_distance(job.job_embedding)
-    fetch = min(limit * _OVERFETCH + len(taken), _RANK_CAP)
     rows = (
         await db.execute(
-            select(TalentPoolProfiles, distance.label("distance"))
+            select(
+                TalentPoolProfiles.id,
+                distance.label("distance"),
+                ParsedCVSubmission.contact_email,
+                ParsedCVSubmission.cv_text_hash,
+                ParsedCVSubmission.parsed_data["skills"].label("skills"),
+            )
             .join(uploader, uploader.id == TalentPoolProfiles.added_by)
             .join(
                 ParsedCVSubmission,
@@ -253,32 +251,51 @@ async def rank(db: AsyncSession, job, scope: str, limit: int) -> list[tuple[Tale
                 ParsedCVSubmission.parse_status == CVParsingStatus.COMPLETED.value,
                 in_scope,
             )
-            # Up to 2,000 rows: their 1,536-number embeddings are not needed here.
-            .options(
-                defer(TalentPoolProfiles.profile_embedding),
-                selectinload(TalentPoolProfiles.parsed_submission),
-            )
-            .order_by(distance.asc(), TalentPoolProfiles.id)
-            .limit(fetch)
         )
     ).all()
 
-    chosen: list[tuple[TalentPoolProfiles, int]] = []
-    seen = set(taken)
-    for profile, dist in rows:
-        keys = _person_keys(profile.parsed_submission)
-        if keys & seen:
-            continue  # already in the pipeline, looked at, or a second CV of someone ranked
-        seen |= keys
-        skills = (profile.parsed_submission.parsed_data or {}).get("skills") or []
+    scored: list[tuple[int, float, uuid.UUID, set[str]]] = []
+    for profile_id, dist, email, cv_hash, skills in rows:
+        keys = {f"e:{email}"} if email else set()
+        if cv_hash:
+            keys.add(f"h:{cv_hash}")
+        if keys & taken:
+            continue  # already on the job, or already looked at for it
         closeness = max(0, min(100, round((1 - dist) * 100)))
+        skills = skills if isinstance(skills, list) else []
         match = max(
             0, min(100, round(closeness * compute_skill_overlap_modulator(skills, job.required_skills)))
         )
-        if match >= _MIN_MATCH:
-            chosen.append((profile, match))
-    chosen.sort(key=lambda pair: pair[1], reverse=True)
-    return chosen[:limit]
+        scored.append((match, dist, profile_id, keys))
+    # Best match first; between equals the closer CV, then a fixed order.
+    scored.sort(key=lambda row: (-row[0], row[1], str(row[2])))
+
+    picked: list[tuple[uuid.UUID, int]] = []
+    seen: set[str] = set()
+    for match, _dist, profile_id, keys in scored:
+        if keys & seen:
+            continue  # a second CV of someone already picked
+        seen |= keys
+        picked.append((profile_id, match))
+        if len(picked) == limit:
+            break
+    if not picked:
+        return []
+
+    profiles = {
+        p.id: p
+        for p in (
+            await db.execute(
+                select(TalentPoolProfiles)
+                .where(TalentPoolProfiles.id.in_([pid for pid, _ in picked]))
+                .options(
+                    defer(TalentPoolProfiles.profile_embedding),
+                    selectinload(TalentPoolProfiles.parsed_submission),
+                )
+            )
+        ).scalars()
+    }
+    return [(profiles[pid], match) for pid, match in picked if pid in profiles]
 
 
 # --- The run (the Celery side) ------------------------------------------------------------------

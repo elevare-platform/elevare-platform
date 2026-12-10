@@ -225,12 +225,12 @@ async def test_an_admin_also_ranks_elevares_pool_but_never_another_companys_uplo
     assert strangers.id not in ranked
 
 
-async def test_only_clean_sourced_cvs_close_enough_are_ranked_best_first(db_session, axis):
+async def test_only_clean_sourced_cvs_are_ranked_best_first_with_no_floor(db_session, axis):
     owner, _ = await company(db_session)
     job = await job_of(db_session, owner, axis)
     best = await cv(db_session, owner, axis, 95)
     good = await cv(db_session, owner, axis, 70)
-    far = await cv(db_session, owner, axis, 30)  # below the Talent Match floor
+    far = await cv(db_session, owner, axis, 30)  # under Talent Matches' floor, still ranked
     archived = await cv(db_session, owner, axis, status="archived")
     failed = await cv(db_session, owner, axis, parse_status=CVParsingStatus.FAILED.value)
     candidate = await user(db_session, make_candidate_user)
@@ -242,8 +242,43 @@ async def test_only_clean_sourced_cvs_close_enough_are_ranked_best_first(db_sess
     )
 
     ranked = [p.id for p, _ in await shortlist.rank(db_session, job, "own", 50)]
-    assert ranked == [best.id, good.id]
-    assert not {far.id, archived.id, failed.id, own_account.id} & set(ranked)
+    assert ranked == [best.id, good.id, far.id]
+    assert not {archived.id, failed.id, own_account.id} & set(ranked)
+
+
+async def test_skills_only_order_the_list_and_never_throw_a_cv_out(db_session, axis):
+    """Production, 2026-12-10: a job with unusual required skills halved nearly every CV under
+    the floor of 40, and the shortlist found 5 CVs in a pool of 7,000."""
+    owner, _ = await company(db_session)
+    job = await job_of(db_session, owner, axis)
+    job.required_skills = ["FMCG", "Manufacturing Operations"]
+    await db_session.flush()
+    other_skills = {**USABLE, "skills": ["Bookkeeping", "Payroll"]}
+    closer_but_other_skills = await cv(db_session, owner, axis, 70, parsed=other_skills)
+    matching_skills = await cv(
+        db_session, owner, axis, 60, parsed={**USABLE, "skills": ["FMCG", "Manufacturing Operations"]}
+    )
+
+    ranked = await shortlist.rank(db_session, job, "own", 50)
+
+    assert [p.id for p, _ in ranked] == [matching_skills.id, closer_but_other_skills.id]
+    assert [match for _, match in ranked] == [60, 35]  # 70 halved: ranked lower, not dropped
+
+
+async def test_the_best_are_picked_from_the_whole_pool_not_only_the_closest_few(db_session, axis):
+    """A CV far down by closeness but with the job's skills can beat closer ones that were halved:
+    every CV in scope is measured before the top ones are taken."""
+    owner, _ = await company(db_session)
+    job = await job_of(db_session, owner, axis)
+    job.required_skills = ["Costing"]
+    await db_session.flush()
+    for _ in range(5):
+        await cv(db_session, owner, axis, 80, parsed={**USABLE, "skills": ["Payroll"]})  # -> 40
+    skilled = await cv(db_session, owner, axis, 50)  # USABLE lists "Costing": stays 50
+
+    ranked = await shortlist.rank(db_session, job, "own", 1)
+
+    assert [p.id for p, _ in ranked] == [skilled.id]
 
 
 async def test_a_person_is_ranked_once_and_not_if_already_in_the_pipeline(db_session, axis):
