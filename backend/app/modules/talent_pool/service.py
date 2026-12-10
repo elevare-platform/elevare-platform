@@ -539,6 +539,11 @@ class TalentPoolService:
                 resp.has_cv_access = await intro_repo.has_accepted_introduction(
                     employer_id=current_user.id, talent_pool_profile_id=profile.id
                 )
+                if not resp.has_cv_access:
+                    # Elevare's CV: the contact details are what the introduction gives, once
+                    # the candidate accepts. Sending the email here let any employer contact
+                    # them directly, without the candidate's agreement or the introduction.
+                    resp.candidate_email = None
 
             enriched.append(resp)
         result["items"] = enriched
