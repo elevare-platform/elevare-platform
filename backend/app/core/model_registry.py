@@ -64,7 +64,11 @@ from app.modules.seen.models import (
     SharedLinkVisit,
     TalentPoolProfileView,
 )
-from app.modules.talent_pool.models import TalentPoolProfiles
+from app.modules.talent_pool.models import (
+    JobShortlistResult,
+    JobShortlistRun,
+    TalentPoolProfiles,
+)
 from app.modules.testimonials.models import Testimonial
 from app.modules.users.models import Organization, User, UserProfile
 
@@ -81,6 +85,8 @@ __all__ = [
     "Job",
     "JobAccessTokens",
     "TalentPoolProfiles",
+    "JobShortlistRun",
+    "JobShortlistResult",
     "User",
     "UserProfile",
     "Organization",

@@ -19,6 +19,7 @@ import api from '@/lib/api'
 import CandidateProfilePanel from '@/components/candidates/CandidateProfilePanel'
 import SourcedCvModal from '@/components/employer/SourcedCvModal'
 import NewBadge from '@/components/employer/NewBadge'
+import ShortlistFromPool from '@/components/employer/ShortlistFromPool'
 import CandidateActionModal from '@/components/employer/CandidateActionModal'
 import { AgeLabel, MinScoreNote, TalentPoolFilterControls } from '@/components/employer/TalentPoolFilters'
 import { useTalentPoolFilters } from '@/hooks/useTalentPoolFilters'
@@ -1012,6 +1013,10 @@ export default function TalentPoolPage() {
               )}
             </div>
           </div>
+
+          {mode === 'job' && (
+            <ShortlistFromPool key={activeJob} jobId={activeJob} onFinished={() => loadProfiles(true)} />
+          )}
 
           {/* Stats */}
           {profiles.length > 0 && <StatsBar profiles={profiles} />}

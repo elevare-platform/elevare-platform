@@ -219,22 +219,16 @@ class TalentPoolRepository:
         return profile
 
     async def list_unscored_for_job(self, job_id: uuid.UUID):
-        """Return profiles with a parsed submission that haven't been scored against this job yet.
+        """Return the CVs in this job's pipeline (sourced for it) with no score yet.
 
-        Includes profiles already sourced for this job that haven't been scored yet,
-        plus pipeline profiles (no job) that can be scored retroactively.
+        CVs with no job are NOT included any more: they are the whole shared pool, and are
+        brought into a job by the shortlist (``shortlist.py``), which ranks first and scores
+        only the closest.
         """
-        from sqlalchemy import or_
-
         stmt = (
             select(TalentPoolProfiles)
             .where(TalentPoolProfiles.parsed_submission_id.is_not(None))
-            .where(
-                or_(
-                    TalentPoolProfiles.sourced_for_job_id == job_id,
-                    TalentPoolProfiles.sourced_for_job_id.is_(None),
-                )
-            )
+            .where(TalentPoolProfiles.sourced_for_job_id == job_id)
             .where(TalentPoolProfiles.ai_score.is_(None))
         )
         result = await self._db.execute(stmt)
