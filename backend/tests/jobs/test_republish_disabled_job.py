@@ -81,6 +81,18 @@ async def test_a_company_with_professional_access_can_re_publish_the_same_job(db
 
 
 @pytest.mark.asyncio
+async def test_publishing_does_not_score_the_pool_against_the_job(db_session, monkeypatch):
+    """It overwrote the scores CVs held for their own jobs (decision of 2026-12-10)."""
+    queued = MagicMock()
+    monkeypatch.setattr(ai_tasks.score_job_against_talent_pool_task, "delay", queued)
+    owner, job = await _company_with_disabled_job(db_session, plan="professional")
+
+    await JobService(db_session).publish_job(job.id, owner)
+
+    queued.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_nothing_is_blocked_while_plan_gating_is_off(db_session, monkeypatch):
     """Production today: gating is off, so every company resolves to Professional."""
     monkeypatch.setattr(settings, "plan_gates_enabled", False)
