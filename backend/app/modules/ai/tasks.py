@@ -1693,16 +1693,72 @@ async def _backfill_missing_candidate_embeddings_async() -> None:
             await engine.dispose()
 
 
+@celery.task
+def backfill_missing_talent_pool_embeddings_task() -> None:
+    """Hourly backstop: sourced CVs that were read cleanly but never got the embedding that
+    matching and the shortlist search by (341 of them on production, 2026-12-10). Without one
+    a CV is invisible to Talent Matches and to "Shortlist from pool".
+
+    The primary trigger is still the end of the CV pipeline; this catches what it missed (a
+    failed embedding call after its retries, or rows made before the trigger existed). It
+    never queues a paid score: embeddings are cheap (OpenAI), scores are not."""
+    asyncio.run(_backfill_missing_talent_pool_embeddings_async())
+
+
+# One run queues at most this many, so a large backlog drains over a few hours.
+POOL_EMBEDDING_BACKFILL_BATCH = 500
+
+
+async def missing_talent_pool_embeddings(db, limit: int) -> list[uuid.UUID]:
+    """Sourced CVs read cleanly with no embedding, oldest first (archived ones are left)."""
+    from sqlalchemy import func as _func
+    from sqlalchemy import select as _select
+
+    from app.modules.ai.models import ParsedCVSubmission
+    from app.modules.talent_pool.enums import TalentPoolStatus
+    from app.modules.talent_pool.models import TalentPoolProfiles
+
+    result = await db.execute(
+        _select(TalentPoolProfiles.id)
+        .join(ParsedCVSubmission, ParsedCVSubmission.id == TalentPoolProfiles.parsed_submission_id)
+        .where(
+            TalentPoolProfiles.candidate_profile_id.is_(None),
+            TalentPoolProfiles.profile_embedding.is_(None),
+            TalentPoolProfiles.status != TalentPoolStatus.ARCHIVED.value,
+            ParsedCVSubmission.parse_status == CVParsingStatus.COMPLETED.value,
+            # A real parse is a JSON object; SQL NULL and a stored JSON null are both nothing.
+            _func.jsonb_typeof(ParsedCVSubmission.parsed_data) == "object",
+        )
+        .order_by(TalentPoolProfiles.created_at, TalentPoolProfiles.id)
+        .limit(limit)
+    )
+    return list(result.scalars().all())
+
+
+async def _backfill_missing_talent_pool_embeddings_async() -> None:
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True, poolclass=NullPool)
+    SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with SessionLocal() as db:
+            missing = await missing_talent_pool_embeddings(db, POOL_EMBEDDING_BACKFILL_BATCH)
+        for profile_id in missing:
+            generate_talent_pool_embedding_task.delay(str(profile_id), rescore=False)
+        logger.info("backfill_missing_talent_pool_embeddings: queued %d CV(s)", len(missing))
+    finally:
+        await engine.dispose()
+
+
 @celery.task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
-def generate_talent_pool_embedding_task(self, profile_id: str) -> None:
+def generate_talent_pool_embedding_task(self, profile_id: str, rescore: bool = True) -> None:
     """Generate and store a profile embedding for a talent pool profile.
 
-    Skips if the embedding source hash hasn't changed since last generation.
+    Skips if the embedding source hash hasn't changed since last generation. ``rescore=False``
+    (the backstop) never queues a score afterwards.
     """
-    asyncio.run(_generate_talent_pool_embedding_async(profile_id))
+    asyncio.run(_generate_talent_pool_embedding_async(profile_id, rescore=rescore))
 
 
-async def _generate_talent_pool_embedding_async(profile_id_str: str) -> None:
+async def _generate_talent_pool_embedding_async(profile_id_str: str, rescore: bool = True) -> None:
     from datetime import UTC as _UTC
     from datetime import datetime as _datetime
 
@@ -1845,8 +1901,9 @@ async def _generate_talent_pool_embedding_async(profile_id_str: str) -> None:
                 profile_id,
             )
 
-            # Re-queue scoring now that embedding exists — keyword fallback may have run first
-            if profile.sourced_for_job_id:
+            # Re-queue scoring now that embedding exists — keyword fallback may have run first.
+            # Not from the backstop: it must never start paid scores on its own.
+            if rescore and profile.sourced_for_job_id:
                 from app.modules.ai.tasks import (
                     score_talent_pool_profile_task as _score_tp,
                 )
