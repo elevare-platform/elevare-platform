@@ -51,6 +51,7 @@ celery = Celery(
         "app.modules.ingestion.tasks",  # candidate ingestion
         "app.modules.introductions.tasks",  # introduction request emails
         "app.modules.interviews.tasks",  # AI video interview invite emails
+        "app.modules.talent_pool.tasks",  # shortlist from pool
         "app.modules.users.tasks",  # role-switch self-heal, account setup reminders
     ],
 )

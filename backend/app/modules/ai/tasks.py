@@ -908,6 +908,71 @@ def score_talent_pool_profile_task(
         ) from exc
 
 
+def job_scoring_hash(job) -> str:
+    """The hash of what a job's score depends on; a score with this hash is current."""
+    from app.modules.jobs.schemas import build_full_description
+
+    effective_description = build_full_description(
+        about_the_role=job.about_the_role,
+        key_responsibilities=job.key_responsibilities,
+        requirements=job.requirements,
+        preferred_certifications=job.preferred_certifications,
+        technical_competencies=job.technical_competencies,
+        what_we_offer=job.what_we_offer,
+        legacy_description=job.description,
+    )
+    return hash_job_scoring_inputs(
+        effective_description, job.required_skills or [], job.seniority_level
+    )
+
+
+async def score_pool_cv_against_job(ai_repo, parsed: dict, job, *, talent_pool_profile_id):
+    """One paid model call: how well a CV read into ``parsed`` fits ``job``. Its cost rows are
+    written whether or not it worked (a failed call is billed too); ``reasoning.failed`` says
+    whether there is a score. Writes nothing else: the caller decides where the score goes."""
+    ai_service = AnthropicCVExtractionService()
+
+    try:
+        # Build rich candidate context from work history
+        tp_work_history_lines = []
+        for role in parsed.get("work_history") or []:
+            t = role.get("title") or ""
+            c = role.get("company") or ""
+            d = role.get("description") or ""
+            if t or d:
+                tp_work_history_lines.append(f"- {t}{' at ' + c if c else ''}: {d}".strip())
+        tp_work_history_text = "\n".join(tp_work_history_lines) or "Not provided"
+
+        candidate_context = (
+            f"Current title: {parsed.get('current_title') or 'Unknown'}\n"
+            f"Profession: {parsed.get('profession') or 'Unknown'}\n"
+            f"Years experience: {parsed.get('years_experience') or 'Unknown'}\n"
+            f"Work history:\n{tp_work_history_text}\n"
+            f"Skills: {', '.join(parsed.get('skills') or [])}\n"
+            f"Summary: {parsed.get('summary') or ''}"
+        )
+
+        job_context = (
+            f"About the role: {job.about_the_role or job.description or ''}\n"
+            f"Key responsibilities: {job.key_responsibilities or ''}\n"
+            f"Requirements: {job.requirements or ''}\n"
+            f"Technical competencies: {job.technical_competencies or ''}\n"
+            f"Preferred certifications: {job.preferred_certifications or ''}"
+        )
+
+        reasoning, fit_attempts = await _generate_tiered_fit_reasoning(
+            ai_service, candidate_context, job_context
+        )
+    finally:
+        # Close before the session/engine tears down so the loop is still alive
+        await ai_service._client.close()
+
+    await _record_fit_costs(
+        ai_repo, fit_attempts, job_id=job.id, talent_pool_profile_id=talent_pool_profile_id
+    )
+    return reasoning
+
+
 async def _score_talent_pool_profile_async(
     profile_id_str: str, job_id_str: str | None = None, final_attempt: bool = False
 ) -> None:
@@ -1104,54 +1169,8 @@ async def _score_talent_pool_profile_async(
                 return
 
             # --- LLM Layer ---
-            parsed = submission.parsed_data
-            ai_service = AnthropicCVExtractionService()
-
-            try:
-                # Build rich candidate context from work history
-                tp_work_history_lines = []
-                for role in parsed.get("work_history") or []:
-                    t = role.get("title") or ""
-                    c = role.get("company") or ""
-                    d = role.get("description") or ""
-                    if t or d:
-                        tp_work_history_lines.append(
-                            f"- {t}{' at ' + c if c else ''}: {d}".strip()
-                        )
-                tp_work_history_text = (
-                    "\n".join(tp_work_history_lines) or "Not provided"
-                )
-
-                candidate_context = (
-                    f"Current title: {parsed.get('current_title') or 'Unknown'}\n"
-                    f"Profession: {parsed.get('profession') or 'Unknown'}\n"
-                    f"Years experience: {parsed.get('years_experience') or 'Unknown'}\n"
-                    f"Work history:\n{tp_work_history_text}\n"
-                    f"Skills: {', '.join(parsed.get('skills') or [])}\n"
-                    f"Summary: {parsed.get('summary') or ''}"
-                )
-
-                job_context = (
-                    f"About the role: {job.about_the_role or job.description or ''}\n"
-                    f"Key responsibilities: {job.key_responsibilities or ''}\n"
-                    f"Requirements: {job.requirements or ''}\n"
-                    f"Technical competencies: {job.technical_competencies or ''}\n"
-                    f"Preferred certifications: {job.preferred_certifications or ''}"
-                )
-
-                reasoning, fit_attempts = await _generate_tiered_fit_reasoning(
-                    ai_service, candidate_context, job_context
-                )
-            finally:
-                # Close before the session/engine tears down so the loop is still alive
-                await ai_service._client.close()
-
-            # Failed calls are billed too, so their cost rows are written either way.
-            await _record_fit_costs(
-                ai_repo,
-                fit_attempts,
-                job_id=effective_job_id,
-                talent_pool_profile_id=profile_id,
+            reasoning = await score_pool_cv_against_job(
+                ai_repo, submission.parsed_data, job, talent_pool_profile_id=profile_id
             )
 
             if reasoning.failed:

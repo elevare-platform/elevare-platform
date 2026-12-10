@@ -907,25 +907,49 @@ class TalentPoolService:
             status="invite_sent",
         )
 
-    async def score_against_job(
-        self,
-        job_id: uuid.UUID,
-    ) -> dict:
-        """Queue scoring for all unscored pipeline profiles against a given job.
+    async def _job_for_scoring(self, current_user: User, job_id: uuid.UUID):
+        """The job, when the user may have candidates scored on it: a job of their own company
+        (an admin: any job) on a plan that includes scoring (Starter: only its free taste
+        job). 404 for a job that is not theirs, so a job id says nothing."""
+        from app.core.exceptions import PlanUpgradeRequiredException
 
-        Only fires for profiles that have a parsed_submission_id.
+        await self._require_job_access(current_user, job_id)
+        if not await self._can_auto_score(current_user, job_id):
+            raise PlanUpgradeRequiredException()
+        return await JobRepository(self._db).get_by_id(job_id)
+
+    async def start_shortlist(self, job_id: uuid.UUID, current_user: User) -> dict:
+        """Start "Shortlist from pool" on a job (``shortlist.py``). 409 ``SHORTLIST_RUNNING``
+        while one is going."""
+        from app.modules.talent_pool import shortlist
+        from app.modules.talent_pool.tasks import run_job_shortlist_task
+
+        job = await self._job_for_scoring(current_user, job_id)
+        run = await shortlist.start_run(self._db, job, current_user)
+        # Only after the commit (in start_run): a worker cannot see an uncommitted run.
+        run_job_shortlist_task.delay(str(run.id))
+        return shortlist.run_view(run)
+
+    async def shortlist_status(self, job_id: uuid.UUID, current_user: User) -> dict:
+        """The job's latest shortlist, or ``{"run": None}``. Same access as starting one,
+        without the plan check, so a company that changed plan still sees its last result."""
+        from app.modules.talent_pool import shortlist
+
+        await self._require_job_access(current_user, job_id)
+        run = await shortlist.latest_run(self._db, job_id)
+        return {"run": shortlist.run_view(run) if run else None}
+
+    async def score_against_job(self, job_id: uuid.UUID, current_user: User) -> dict:
+        """Queue scoring for the job's own unscored pipeline CVs (those sourced for it).
+
+        It used to score every CV in the pool with no job as well, for any job id: other
+        companies' private uploads and all of Elevare's pool, at Elevare's cost, writing that
+        job's score onto shared rows. Bringing pool CVs into a job is the shortlist's work now.
         Hash-based idempotency in the task prevents redundant LLM calls.
         """
         from app.modules.ai.tasks import score_talent_pool_profile_task
-        from app.modules.jobs.repository import JobRepository
 
-        job_repo = JobRepository(self._db)
-        job = await job_repo.get_by_id(job_id)
-        if not job:
-            raise JobNotFoundError()
-
-        # Get all profiles that have a parsed submission (uploaded CVs, not self-registered)
-        # and are sourced for this job or have no job yet
+        await self._job_for_scoring(current_user, job_id)
         profiles = await self._repo.list_unscored_for_job(job_id)
         queued = 0
         for profile in profiles:
@@ -1121,9 +1145,10 @@ class TalentPoolService:
         if not job:
             raise JobNotFoundError()
 
-        # Admins can trigger scoring for any job; employers only their own —
-        # same rule get_job_matches already enforces for viewing matches.
-        if job.employer_id != current_user.id and current_user.role != "ADMIN":
+        # Admins can trigger scoring for any job; employers only their own company's (D2).
+        from app.core.ownership import can_manage_job
+
+        if current_user.role != "ADMIN" and not can_manage_job(current_user, job):
             raise PermissionDeniedException()
 
         current_job_hash = hash_job_scoring_inputs(

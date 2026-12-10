@@ -229,11 +229,11 @@ async def score_against_job(
     service: TalentPoolService = Depends(_get_talent_pool_service),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Queue scoring for all unscored pipeline profiles against a given job.
+    """Queue scoring for the job's own unscored pipeline CVs.
 
     Returns immediately with a count of queued tasks — scoring runs in the
-    background. Professional+ — this is a real LLM call per unscored
-    profile, potentially the whole pool at once.
+    background. Professional+ — a real LLM call per unscored CV. Only a job of
+    the caller's company (404 otherwise).
     """
     if current_user.role != "ADMIN":
         from app.modules.billing.service import BillingService
@@ -241,7 +241,33 @@ async def score_against_job(
         billing_service = BillingService(db)
         await billing_service.assert_professional_or_above(current_user.organization_id)
 
-    return await service.score_against_job(job_id)
+    return await service.score_against_job(job_id, current_user)
+
+
+@router.post("/jobs/{job_id}/shortlist", status_code=202)
+async def start_job_shortlist(
+    job_id: uuid.UUID,
+    current_user: User = Depends(require_role("EMPLOYER", "ADMIN")),
+    service: TalentPoolService = Depends(_get_talent_pool_service),
+) -> dict:
+    """Shortlist from pool: rank the pool's CVs against the job, score the closest 50, and add
+    those scoring 65 or more to its pipeline. Runs in the background; poll the GET.
+
+    An employer's run ranks their own company's uploads; an admin's also Elevare's pool.
+    Errors: 404 ``JOB_NOT_FOUND`` (not the caller's company's job), 403
+    ``PLAN_UPGRADE_REQUIRED`` (Starter, except its free taste job), 409 ``SHORTLIST_RUNNING``.
+    """
+    return await service.start_shortlist(job_id, current_user)
+
+
+@router.get("/jobs/{job_id}/shortlist")
+async def get_job_shortlist(
+    job_id: uuid.UUID,
+    current_user: User = Depends(require_role("EMPLOYER", "ADMIN")),
+    service: TalentPoolService = Depends(_get_talent_pool_service),
+) -> dict:
+    """The job's latest shortlist and its progress: ``{"run": {...}}`` or ``{"run": null}``."""
+    return await service.shortlist_status(job_id, current_user)
 
 
 @router.get("/matches/{job_id}/new-count", response_model=dict)

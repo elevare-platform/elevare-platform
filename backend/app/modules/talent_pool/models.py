@@ -181,3 +181,89 @@ class TalentPoolProfiles(BaseModel):
         "MatchNotification",
         back_populates="talent_pool_profile",
     )
+
+
+class JobShortlistRun(BaseModel):
+    """One "Shortlist from pool" on a job: the CVs in the pool closest to the job are scored and
+    those at the cut-off or above join its pipeline (``talent_pool/shortlist.py``).
+
+    At most one run per job is queued or running at a time: a partial unique index, so two
+    clicks at the same moment cannot start two paid runs. ``last_progress_at`` moves with
+    every CV; a run that has not moved for a while is taken as dead (its worker was restarted)
+    and no longer blocks a new one."""
+
+    __tablename__ = "job_shortlist_runs"
+    __table_args__ = (
+        sa.Index(
+            "uq_job_shortlist_runs_one_active_per_job",
+            "job_id",
+            unique=True,
+            postgresql_where=sa.text("status IN ('queued', 'running')"),
+        ),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    started_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    # "own": the job's company's own uploads; "all": also Elevare's pool (an admin's run).
+    scope: Mapped[str] = mapped_column(String(10), nullable=False)
+    # queued | running | completed | failed | abandoned
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued")
+    requested: Mapped[int] = mapped_column(Integer, nullable=False)
+    total: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    added: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    below_cutoff: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    could_not_score: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_progress_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class JobShortlistResult(BaseModel):
+    """What a shortlist did with one CV for one job. One row per (job, CV), so "score the next
+    50" leaves out everyone already looked at and nobody is paid for twice; only
+    ``could_not_score`` is looked at again."""
+
+    __tablename__ = "job_shortlist_results"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "job_id", "talent_pool_profile_id", name="uq_job_shortlist_results_job_profile"
+        ),
+    )
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("job_shortlist_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    # The pool CV that was looked at.
+    talent_pool_profile_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("talent_pool_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # The pipeline entry it became, when it was added (the same row, or its copy for this job).
+    added_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("talent_pool_profiles.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    match_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # pending | added | below_cutoff | already_applied | registered | could_not_score
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
