@@ -67,6 +67,7 @@ from app.modules.seen.models import (
 from app.modules.talent_pool.models import (
     JobShortlistResult,
     JobShortlistRun,
+    TalentPoolJobEntry,
     TalentPoolProfiles,
 )
 from app.modules.testimonials.models import Testimonial
@@ -87,6 +88,7 @@ __all__ = [
     "TalentPoolProfiles",
     "JobShortlistRun",
     "JobShortlistResult",
+    "TalentPoolJobEntry",
     "User",
     "UserProfile",
     "Organization",

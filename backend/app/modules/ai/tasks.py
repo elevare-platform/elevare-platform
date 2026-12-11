@@ -36,6 +36,7 @@ from app.modules.ai.service import AnthropicCVExtractionService
 from app.modules.applications.repository import ApplicationRepository
 from app.modules.candidates.repository import CandidateRepository
 from app.modules.jobs.repository import JobRepository
+from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.repository import TalentPoolRepository
 
 logger = logging.getLogger(__name__)
@@ -139,15 +140,24 @@ async def _generate_tiered_fit_reasoning(ai_service, candidate_context, job_cont
     return reasoning, attempts
 
 
-async def _save_unscored(db, repo, row, reason: str) -> None:
+async def _save_unscored(db, repo, row, reason: str, *, job_id=None) -> None:
     """Record why a candidate has no score (see scoring_outcome.py) and commit.
 
     Saves no score and no hash, so nothing treats the row as already scored; a real
-    score already on the row is left alone.
+    score already on the row is left alone. For a pool CV, ``job_id`` is the job it was being
+    scored for (its own job when left out: a CV that cannot be read fails for every job), and
+    the CV's entry for its own job gets the same (plan 5B, ``talent_pool.job_entries``).
     """
     fields = failure_fields(row, reason)
     if fields:
         await repo.update(row.id, fields)
+    if isinstance(row, TalentPoolProfiles):
+        from app.modules.talent_pool import job_entries
+
+        await job_entries.mirror(
+            db, row, result_for_job_id=job_id or row.sourced_for_job_id
+        )
+    if fields:
         # Only when something was recorded: a row that keeps its real score is not news.
         # And not for a spent allowance: that is expected, not something to be warned about.
         if reason != PLAN_LIMIT:
@@ -1137,7 +1147,9 @@ async def _score_talent_pool_profile_async(
                     "score_talent_pool_profile: monthly AI-scoring allowance spent; not scoring profile %s",
                     profile_id,
                 )
-                await _save_unscored(db, talent_pool_repo, talent_pool, PLAN_LIMIT)
+                await _save_unscored(
+                    db, talent_pool_repo, talent_pool, PLAN_LIMIT, job_id=job.id
+                )
                 return
 
             # --- Hash-based cache check - skip LLM if nothing changed
@@ -1176,7 +1188,9 @@ async def _score_talent_pool_profile_async(
             if reasoning.failed:
                 # No score and no hash: the row says why, nothing treats it as
                 # already scored, and raising lets Celery try again with backoff.
-                await _save_unscored(db, talent_pool_repo, talent_pool, SCORING_FAILED)
+                await _save_unscored(
+                    db, talent_pool_repo, talent_pool, SCORING_FAILED, job_id=job.id
+                )
                 raise ScoringFailed(
                     f"Scoring failed for talent pool profile {profile_id}"
                 )
@@ -1194,6 +1208,10 @@ async def _score_talent_pool_profile_async(
                     "ai_score_computed_at": datetime.now(UTC),
                 },
             )
+            # Plan 5B: the CV's entry for this job, when this is the job it is on.
+            from app.modules.talent_pool import job_entries
+
+            await job_entries.mirror(db, talent_pool, result_for_job_id=job.id)
 
             await db.commit()
             logger.info(

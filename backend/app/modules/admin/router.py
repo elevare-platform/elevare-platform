@@ -483,7 +483,7 @@ async def reindex_ai(
     from app.modules.candidates.models import CandidateProfile
     from app.modules.jobs.enums import JobStatus
     from app.modules.jobs.models import Job
-    from app.modules.talent_pool.models import TalentPoolProfiles
+    from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 
     # ── 1. Clear embedding hashes ──────────────────────────────────────────
     await db.execute(update(CandidateProfile).values(embedding_source_hash=None))
@@ -503,6 +503,13 @@ async def reindex_ai(
     )
     await db.execute(
         update(TalentPoolProfiles).values(
+            ai_score_job_hash=None,
+            ai_score_cv_hash=None,
+        )
+    )
+    # Plan 5B: the per-job entries are kept the same as the columns above.
+    await db.execute(
+        update(TalentPoolJobEntry).values(
             ai_score_job_hash=None,
             ai_score_cv_hash=None,
         )

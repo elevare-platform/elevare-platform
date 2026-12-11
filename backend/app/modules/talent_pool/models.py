@@ -278,3 +278,53 @@ class JobShortlistResult(BaseModel):
     # pending | added | below_cutoff | already_applied | registered | could_not_score
     outcome: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
+
+
+class TalentPoolJobEntry(BaseModel):
+    """A pool CV on one job: that job's score and the CV's pipeline status for that job (plan
+    5B, migration p22_0053). Today a CV has one score slot and one status slot, so one job's
+    overwrote another's.
+
+    Step 1b (now): written alongside the old columns by ``talent_pool.job_entries.mirror`` for
+    the job the CV is on (``sourced_for_job_id``); nothing reads it yet. Step 2 switches the
+    readers here, step 3 drops the old columns. "Promoted" stays on the CV."""
+
+    __tablename__ = "talent_pool_job_entries"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "job_id", "talent_pool_profile_id", name="uq_talent_pool_job_entries_job_profile"
+        ),
+        sa.Index("ix_talent_pool_job_entries_job_id_ai_score", "job_id", "ai_score"),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    talent_pool_profile_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("talent_pool_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Who put the CV on the job; NULL when not known (copied from before this table).
+    added_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    # new | shortlisted | archived, for this job.
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=TalentPoolStatus.NEW.value,
+        server_default=TalentPoolStatus.NEW.value,
+    )
+    # The job's score: same meaning as the columns of the same name on TalentPoolProfiles.
+    ai_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_strengths: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    ai_weaknesses: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    ai_fit_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_score_job_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_score_cv_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_score_failure: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    ai_score_computed_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
