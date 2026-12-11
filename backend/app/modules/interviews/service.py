@@ -2719,32 +2719,25 @@ class InterviewService:
                 )
             return None, None, None, None
 
-        if not profile or profile.ai_score is None or not profile.ai_score_job_hash:
+        if not profile:
+            return None, None, None, None
+        # Plan 5B: the CV's score for this job is on its entry for the job.
+        from app.modules.talent_pool import job_entries
+
+        entry = await job_entries.get(self._db, profile.id, job.id)
+        if entry is None or entry.ai_score is None or not entry.ai_score_job_hash:
             return None, None, None, None
 
-        from app.modules.ai.scoring_service import hash_job_scoring_inputs
-        from app.modules.jobs.schemas import build_full_description
+        from app.modules.ai.tasks import job_scoring_hash
 
-        description = build_full_description(
-            about_the_role=job.about_the_role,
-            key_responsibilities=job.key_responsibilities,
-            requirements=job.requirements,
-            preferred_certifications=job.preferred_certifications,
-            technical_competencies=job.technical_competencies,
-            what_we_offer=job.what_we_offer,
-            legacy_description=job.description,
-        )
-        current_hash = hash_job_scoring_inputs(
-            description, job.required_skills or [], job.seniority_level
-        )
-        if current_hash != profile.ai_score_job_hash:
-            # Stale — this profile was last scored against a different job.
+        if job_scoring_hash(job) != entry.ai_score_job_hash:
+            # Stale — the job was edited after this score was computed.
             return None, None, None, None
 
         return (
-            profile.ai_score,
-            profile.ai_strengths,
-            profile.ai_weaknesses,
-            profile.ai_fit_summary,
+            entry.ai_score,
+            entry.ai_strengths,
+            entry.ai_weaknesses,
+            entry.ai_fit_summary,
         )
 

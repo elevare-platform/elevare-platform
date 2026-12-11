@@ -100,7 +100,12 @@ class RescoreService:
             ) + await self._repo.count_pipeline(job_id, now)
 
         plan = await self._plan(candidates)
-        await self._mirror_pool_rows(job_id, [row for _, row, _ in plan["reparse"]])
+        # The job's entries are what "needs a rescore" is read from, so everything queued is
+        # marked there too: a second press must not queue (and pay for) the same CV again.
+        await self._mirror_pool_rows(
+            job_id,
+            [row for _, row in plan["scoring"]] + [row for _, row, _ in plan["reparse"]],
+        )
         await self._db.commit()
         started = self._start(plan)
         # Rows that could not be queued say so, rather than sitting as "waiting".
@@ -130,7 +135,13 @@ class RescoreService:
             kind = "pipeline"
         if row is None:
             raise NotFoundException("That candidate is not on this job")
-        if has_real_score(row):
+        scored = row
+        if kind == "pipeline":
+            # Plan 5B: its score for this job, not whatever the CV last got for any job.
+            from app.modules.talent_pool import job_entries
+
+            scored = await job_entries.get(self._db, row.id, job_id)
+        if scored is not None and has_real_score(scored):
             raise ValidationException(
                 "This candidate already has a score, so there is nothing to rescore"
             )

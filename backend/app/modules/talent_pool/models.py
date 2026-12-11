@@ -285,9 +285,9 @@ class TalentPoolJobEntry(BaseModel):
     5B, migration p22_0053). Today a CV has one score slot and one status slot, so one job's
     overwrote another's.
 
-    Step 1b (now): written alongside the old columns by ``talent_pool.job_entries.mirror`` for
-    the job the CV is on (``sourced_for_job_id``); nothing reads it yet. Step 2 switches the
-    readers here, step 3 drops the old columns. "Promoted" stays on the CV."""
+    Step 2 (now): the job screens read the entries (see ``talent_pool.job_entries``); the old
+    score columns on the CV are still written for its own job, step 3 drops them. "Promoted"
+    and the CV-wide "removed from the pool" stay on the CV."""
 
     __tablename__ = "talent_pool_job_entries"
     __table_args__ = (
@@ -309,6 +309,11 @@ class TalentPoolJobEntry(BaseModel):
     # Who put the CV on the job; NULL when not known (copied from before this table).
     added_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    # In the job's pipeline (the CV is on the job), or only the CV's score for a job it is not
+    # on (Talent Matches), which the pipeline does not list. Migration p22_0054.
+    in_pipeline: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=True, server_default=sa.true()
     )
     # new | shortlisted | archived, for this job.
     status: Mapped[str] = mapped_column(

@@ -11,6 +11,7 @@ from app.modules.interview_share.service import InterviewShareService
 from app.modules.interviews.models import InterviewTranscriptCheck
 from tests.conftest import make_employer, make_job, make_organization_for
 from tests.interviews.conftest import (
+    give_job_entries,
     make_candidate_profile,
     make_candidate_user,
     make_interview,
@@ -238,7 +239,7 @@ async def test_the_cv_assessment_is_shown_beside_the_interview_assessment(db_ses
     profile.ai_score_job_hash = hash_job_scoring_inputs(
         description, job.required_skills or [], job.seniority_level
     )
-    await db_session.flush()
+    await give_job_entries(db_session, profile, job_id=job.id)  # its score for the job
     await add_to_list(db_session, employer, job, profile, **completed())
 
     [candidate] = (await results(db_session, employer, job)).candidates

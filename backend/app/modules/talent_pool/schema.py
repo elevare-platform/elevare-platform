@@ -23,6 +23,9 @@ class TalentPoolStatusUpdateRequest(BaseModel):
     """Payload for updating a talent pool profile's status."""
 
     status: str  # new, shortlisted, archived
+    # The job this status is for (plan 5B: a CV has a status per job). Left out, the job the CV
+    # is on; a CV on no job then gets a 422.
+    job_id: uuid.UUID | None = None
 
 
 class TalentPoolEmailUpdateRequest(BaseModel):
@@ -85,6 +88,10 @@ class TalentPoolProfileResponse(BaseModel):
     # Set on the answer to an upload that found the CV already in the pool: nothing was added,
     # this is the profile that was already there (its job is ``sourced_for_job_id``).
     already_in_pool: bool = False
+    # The CV's company (or an admin) took it out of the pool ("Remove from pool", the CV-wide
+    # archive). On a job's pipeline ``status`` is the CV's status for that job (plan 5B), so
+    # this is how a removed CV is told apart there.
+    removed_from_pool: bool = False
 
     # Enriched from parsed_data — not stored on the model, populated by the service
     candidate_name: str | None = None
@@ -168,8 +175,10 @@ class TalentMatchResponse(BaseModel):
         ownership: str = "admin_sourced",
         cv_download_url: str | None = None,
         is_new: bool = False,
-        assessment_is_current_for_job: bool = True,
+        assessment=None,
     ) -> "TalentMatchResponse":
+        """``assessment``: the CV's score for this job (its plan 5B entry), only when it is
+        current for the job's inputs; None shows no assessment."""
         return cls(
             profile_id=profile.id,
             similarity_score=max(0, min(100, similarity_score)),
@@ -183,15 +192,9 @@ class TalentMatchResponse(BaseModel):
             candidate_profile_id=profile.candidate_profile_id,
             ownership=ownership,
             cv_download_url=cv_download_url,
-            ai_strengths=profile.ai_strengths
-            if assessment_is_current_for_job
-            else None,
-            ai_weaknesses=profile.ai_weaknesses
-            if assessment_is_current_for_job
-            else None,
-            ai_fit_summary=profile.ai_fit_summary
-            if assessment_is_current_for_job
-            else None,
+            ai_strengths=assessment.ai_strengths if assessment is not None else None,
+            ai_weaknesses=assessment.ai_weaknesses if assessment is not None else None,
+            ai_fit_summary=assessment.ai_fit_summary if assessment is not None else None,
             is_new=is_new,
         )
 

@@ -10,7 +10,7 @@ from app.modules.ai.models import ParsedCVSubmission
 from app.modules.applications.models import Application
 from app.modules.candidates.models import CandidateCvs
 from app.modules.jobs.models import Job
-from app.modules.talent_pool.models import TalentPoolProfiles
+from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 
 # Without a failure marker and without a score, a candidate is normally just waiting
 # for scoring to finish. After this long it has been forgotten (an application scored
@@ -60,14 +60,23 @@ class RescoreRepository:
         )
 
     def _pipeline(self, job_id: uuid.UUID, now: datetime):
+        """The job's pipeline CVs judged by their score for THIS job (plan 5B entry), so a CV
+        whose only score is for another job counts as unscored here."""
         return (
             select(TalentPoolProfiles)
+            .join(
+                TalentPoolJobEntry,
+                and_(
+                    TalentPoolJobEntry.talent_pool_profile_id == TalentPoolProfiles.id,
+                    TalentPoolJobEntry.job_id == job_id,
+                ),
+            )
             .where(
                 TalentPoolProfiles.sourced_for_job_id == job_id,
                 TalentPoolProfiles.parsed_submission_id.is_not(None),
-                _needs_rescore(TalentPoolProfiles, now),
+                _needs_rescore(TalentPoolJobEntry, now),
             )
-            .order_by(TalentPoolProfiles.updated_at.asc(), TalentPoolProfiles.id)
+            .order_by(TalentPoolJobEntry.updated_at.asc(), TalentPoolProfiles.id)
         )
 
     async def count_applications(self, job_id: uuid.UUID, now: datetime) -> int:

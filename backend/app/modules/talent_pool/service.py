@@ -20,6 +20,7 @@ from app.core.exceptions import (
 from app.core.ownership import owns_pool_cv, pool_cv_company
 from app.modules.ai.cv_parsing_service import CVParsingService
 from app.modules.ai.repository import AIRepository
+from app.modules.ai.scoring_outcome import CV_UNREADABLE
 from app.modules.ai.tasks import score_talent_pool_profile_task
 from app.modules.auth.service import AuthService
 from app.modules.candidates.enums import VisibilityStatus
@@ -520,11 +521,22 @@ class TalentPoolService:
         from app.modules.introductions.repository import IntroductionRepository
 
         intro_repo = IntroductionRepository(self._db)
+        # A job's pipeline shows each CV's status and score for that job (plan 5B).
+        entries = (
+            await job_entries.for_job(
+                self._db, [profile.id for profile in result["items"]], job_id
+            )
+            if job_id
+            else None
+        )
 
         enriched = []
         for profile in result["items"]:
             resp = TalentPoolProfileResponse.model_validate(profile)
             resp = await self._enrich(profile, resp)
+            resp.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
+            if entries is not None:
+                job_entries.show_for_job(resp, profile, entries.get(profile.id))
             resp.is_new = (
                 baseline is not None and profile.created_at > baseline and profile.id not in opened
             )
@@ -603,15 +615,12 @@ class TalentPoolService:
         not a partial/empty profile — there is no legitimate "preview" tier
         for a sourced CV the employer hasn't been granted access to.
 
-        ``ai_score``/``ai_fit_summary``/etc. are a single set of columns per
-        profile — computed against whichever job most recently triggered
-        scoring, not per job viewed from. Without a ``job_id`` (e.g. the
-        job-less Candidate Search flow) there is no job to judge relevance
-        against, so the assessment is never included. With a ``job_id``, it's
-        only included if ``ai_score_job_hash`` still matches that job's
-        current scoring inputs — otherwise the stored assessment is stale
-        (computed against a different job) and would be actively misleading
-        to show as if it were about this one.
+        Without a ``job_id`` (e.g. the job-less Candidate Search flow) there
+        is no job to judge relevance against, so the assessment is never
+        included. With a ``job_id``, ``status`` and the assessment are the
+        CV's for that job (its plan 5B entry), and the assessment only while
+        its ``ai_score_job_hash`` still matches that job's current scoring
+        inputs — otherwise it is stale (the job was edited since).
         """
         from app.core.storage import get_storage_service
 
@@ -624,32 +633,30 @@ class TalentPoolService:
         response = TalentPoolProfileResponse.model_validate(profile)
         response = await self._enrich(profile, response)
 
+        response.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
+
         # Only surface the AI assessment if it's verifiably about the job
         # currently being viewed from — never guess, never show it
-        # unqualified.
+        # unqualified. Plan 5B: it is the CV's entry for that job, and still
+        # only while the job is unchanged since it was scored.
         assessment_is_current_for_job = False
-        if job_id and profile.ai_score_job_hash:
+        entry = await job_entries.get(self._db, profile.id, job_id) if job_id else None
+        if entry is not None:
+            job_entries.show_for_job(response, profile, entry)
+        if entry is not None and entry.ai_score_job_hash:
             job = await JobRepository(self._db).get_by_id(job_id)
             if job:
-                from app.modules.ai.scoring_service import hash_job_scoring_inputs
-                from app.modules.jobs.schemas import build_full_description
+                from app.modules.ai.tasks import job_scoring_hash
 
-                current_job_hash = hash_job_scoring_inputs(
-                    build_full_description(
-                        about_the_role=job.about_the_role,
-                        key_responsibilities=job.key_responsibilities,
-                        requirements=job.requirements,
-                        preferred_certifications=job.preferred_certifications,
-                        technical_competencies=job.technical_competencies,
-                        what_we_offer=job.what_we_offer,
-                        legacy_description=job.description,
-                    ),
-                    job.required_skills or [],
-                    job.seniority_level,
-                )
                 assessment_is_current_for_job = (
-                    current_job_hash == profile.ai_score_job_hash
+                    job_scoring_hash(job) == entry.ai_score_job_hash
                 )
+        elif job_id:
+            response.status = job_entries.status_for_job(profile, None)
+            # A failure on the CV is for its own job, except an unreadable CV: no job can
+            # score it, so that reason holds from any job.
+            if response.ai_score_failure != CV_UNREADABLE:
+                response.ai_score_failure = None
 
         if not assessment_is_current_for_job:
             response.ai_score = None
@@ -777,78 +784,142 @@ class TalentPoolService:
         self,
         profile_id: uuid.UUID,
         data: TalentPoolStatusUpdateRequest,
+        current_user: User,
     ) -> TalentPoolProfileResponse:
-        """Update the status of a talent pool profile.
+        """Set a CV's status (new / shortlisted / archived) for ONE job (plan 5B): its entry
+        for ``data.job_id``, or for the job the CV is on when the request names none (what the
+        screens sent before job_id existed). Only someone who may manage that job (an admin: any
+        job), and only for a CV they can see (their company's, Elevare's, or a registered
+        candidate shown in Talent Matches). A CV not on the job gets an entry outside its
+        pipeline. The CV-wide "remove from the pool" is ``set_in_pool``.
 
-        Sends a shortlist notification email when status transitions to SHORTLISTED.
-        Raises ValidationException for disallowed status values (PROMOTED/PROMOTED_PENDING).
+        Sends a shortlist notification email when the status becomes SHORTLISTED, only to a
+        candidate the company may contact: its own upload, a registered candidate, or any for
+        an admin. Never for Elevare's CV, whose contact goes through an introduction.
         """
-        allowed_status = {s.value for s in TalentPoolStatus} - {
-            TalentPoolStatus.PROMOTED.value,
-            TalentPoolStatus.PROMOTED_PENDING.value,
-        }
-        if data.status not in allowed_status:
-            raise ValidationException(f"Invalid status. Allowed: {allowed_status}")
+        if data.status not in job_entries.PER_JOB_STATUSES:
+            raise ValidationException(
+                f"Invalid status. Allowed: {sorted(job_entries.PER_JOB_STATUSES)}"
+            )
 
-        profile = await self._repo.update(profile_id, {"status": data.status})
-        if not profile:
+        is_admin = current_user.role == UserRole.ADMIN.value
+        profile = await self._repo.get_by_id(profile_id)
+        if profile is None or not (
+            profile.candidate_profile_id is not None
+            or await self._repo.visible_profile_exists(
+                profile_id, current_user.id, is_admin, current_user.organization_id
+            )
+        ):
             raise SubmissionNotFound()
-        await job_entries.mirror(self._db, profile)  # plan 5B: the status for its job
+        job_id = data.job_id or profile.sourced_for_job_id
+        if job_id is None:
+            raise ValidationException(
+                "This candidate is not on a job. Open the job to change their status for it."
+            )
+        await self._require_job_access(current_user, job_id)
 
-        # Send email notification when shortlisted, if email is available
-        if data.status == TalentPoolStatus.SHORTLISTED.value:
-            try:
-                candidate_email: str | None = None
+        entry = await job_entries.get_or_make(self._db, profile, job_id)
+        became_shortlisted = (
+            data.status == TalentPoolStatus.SHORTLISTED.value
+            and entry.status != TalentPoolStatus.SHORTLISTED.value
+        )
+        entry.status = data.status
+        await self._db.commit()
 
-                # Try parsed submission first (sourced CVs and registered candidates who uploaded)
-                if profile.parsed_submission_id:
-                    submission = await self._ai_repo.get_submission_by_id(
-                        profile.parsed_submission_id
-                    )
-                    candidate_email = (
-                        (submission.parsed_data or {}).get("email")
-                        if submission
-                        else None
-                    )
+        may_contact = (
+            is_admin
+            or profile.candidate_profile_id is not None
+            or owns_pool_cv(current_user, profile)
+        )
+        if became_shortlisted and may_contact:
+            await self._send_shortlisted_email(profile)
 
-                # Fallback — self-registered candidate with no parsed submission
-                if not candidate_email and profile.candidate_profile_id:
-                    from sqlalchemy import select
+        response = TalentPoolProfileResponse.model_validate(profile)
+        response.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
+        return job_entries.show_for_job(response, profile, entry)
 
-                    from app.modules.candidates.models import CandidateProfile
-                    from app.modules.users.models import User as UserModel
+    async def set_in_pool(
+        self, profile_id: uuid.UUID, current_user: User, *, in_pool: bool
+    ) -> TalentPoolProfileResponse:
+        """"Remove from pool" / "Return to pool": the CV-wide archive (decision 2026-12-11), for
+        junk, duplicates and people who asked to be removed. Only the CV's company
+        (``owns_pool_cv``) or an admin; Elevare's CVs only an admin. Not for a registered
+        candidate's own profile, nor a CV that became an application. Its per-job statuses
+        stay as they are."""
+        is_admin = current_user.role == UserRole.ADMIN.value
+        profile = await self._repo.get_by_id(profile_id)
+        if profile is None or not await self._repo.visible_profile_exists(
+            profile_id, current_user.id, is_admin, current_user.organization_id
+        ):
+            raise SubmissionNotFound()
+        if not (is_admin or owns_pool_cv(current_user, profile)):
+            raise PermissionDeniedException(
+                "Only the company that added this candidate can remove them from the pool."
+            )
+        if profile.candidate_profile_id is not None:
+            raise ValidationException(
+                "A registered candidate manages their own profile and cannot be removed here."
+            )
+        if profile.status in (
+            TalentPoolStatus.PROMOTED_PENDING.value,
+            TalentPoolStatus.PROMOTED.value,
+        ):
+            raise ValidationException(
+                "This candidate has been invited to apply, so they stay in the pool."
+            )
 
-                    result = await self._db.execute(
-                        select(UserModel.email)
-                        .join(
-                            CandidateProfile, CandidateProfile.user_id == UserModel.id
-                        )
-                        .where(CandidateProfile.id == profile.candidate_profile_id)
-                    )
-                    candidate_email = result.scalar_one_or_none()
+        profile.status = (
+            TalentPoolStatus.NEW.value if in_pool else TalentPoolStatus.ARCHIVED.value
+        )
+        await self._db.commit()
+        response = TalentPoolProfileResponse.model_validate(profile)
+        response.removed_from_pool = not in_pool
+        return response
 
-                if candidate_email:
-                    from app.core.config import settings
-                    from app.core.email import get_email_service
+    async def _send_shortlisted_email(self, profile) -> None:
+        """Tell the candidate they were shortlisted, if an email can be found. Never raises."""
+        profile_id = profile.id
+        try:
+            candidate_email: str | None = None
 
-                    email_service = get_email_service()
-                    if settings.email_stub_mode:
-                        logger.info(
-                            "Talent pool shortlist notification → %s", candidate_email
-                        )
-                    else:
-                        await email_service.send_status_update(
-                            candidate_email=candidate_email,
-                            job_title="a role",
-                            new_status="shortlisted",
-                        )
-            except Exception:
-                logger.warning(
-                    "Failed to send shortlist notification for profile %s", profile_id
+            # Try parsed submission first (sourced CVs and registered candidates who uploaded)
+            if profile.parsed_submission_id:
+                submission = await self._ai_repo.get_submission_by_id(
+                    profile.parsed_submission_id
+                )
+                candidate_email = (
+                    (submission.parsed_data or {}).get("email") if submission else None
                 )
 
-        await self._db.commit()
-        return TalentPoolProfileResponse.model_validate(profile)
+            # Fallback — self-registered candidate with no parsed submission
+            if not candidate_email and profile.candidate_profile_id:
+                from sqlalchemy import select
+
+                from app.modules.candidates.models import CandidateProfile
+                from app.modules.users.models import User as UserModel
+
+                result = await self._db.execute(
+                    select(UserModel.email)
+                    .join(CandidateProfile, CandidateProfile.user_id == UserModel.id)
+                    .where(CandidateProfile.id == profile.candidate_profile_id)
+                )
+                candidate_email = result.scalar_one_or_none()
+
+            if candidate_email:
+                from app.core.config import settings
+                from app.core.email import get_email_service
+
+                email_service = get_email_service()
+                if settings.email_stub_mode:
+                    logger.info("Talent pool shortlist notification → %s", candidate_email)
+                else:
+                    await email_service.send_status_update(
+                        candidate_email=candidate_email,
+                        job_title="a role",
+                        new_status="shortlisted",
+                    )
+        except Exception:
+            logger.warning("Failed to send shortlist notification for profile %s", profile_id)
 
     async def promote(
         self,
@@ -1006,12 +1077,9 @@ class TalentPoolService:
                 "Job embedding not yet generated — check back shortly."
             )
 
-        # A profile's ai_score/ai_fit_summary/ai_strengths/ai_weaknesses are a
-        # single set of columns computed against whichever job most recently
-        # triggered scoring (see get_profile's docstring for the same
-        # constraint) — not necessarily this job. Only surface them here if
-        # they were actually computed against this job's current inputs,
-        # same rule get_profile already enforces for the single-profile view.
+        # A CV's score for this job is on its entry for the job (plan 5B); it is shown only
+        # if it was computed against this job's current inputs, the same rule get_profile
+        # enforces for the single-profile view.
         current_job_hash = hash_job_scoring_inputs(
             build_full_description(
                 about_the_role=job.about_the_role,
@@ -1055,6 +1123,18 @@ class TalentPoolService:
                     "matched_skills": matched_skills,
                 }
             )
+
+        # Each CV's score for THIS job (plan 5B entries), shown only while the job's inputs
+        # are what it was scored on.
+        current_scores = {
+            profile_id: job_entry
+            for profile_id, job_entry in (
+                await job_entries.for_job(
+                    self._db, [match["profile"].id for match in scored], job_id
+                )
+            ).items()
+            if job_entry.ai_score_job_hash == current_job_hash
+        }
 
         # Pass 2 — only for the final set that will actually display, resolve
         # the CV download URL (presigned URL generation + an extra query for
@@ -1113,9 +1193,7 @@ class TalentPoolService:
                     ownership=ownership,
                     cv_download_url=cv_download_url,
                     is_new=profile.id in new_profile_ids,
-                    assessment_is_current_for_job=(
-                        profile.ai_score_job_hash == current_job_hash
-                    ),
+                    assessment=current_scores.get(profile.id),
                 )
             )
 
@@ -1170,7 +1248,9 @@ class TalentPoolService:
             job.seniority_level,
         )
 
-        if profile.ai_score_job_hash == current_job_hash:
+        # Plan 5B: its score for THIS job, on its entry for the job.
+        entry = await job_entries.get(self._db, profile.id, job.id)
+        if entry is not None and entry.ai_score_job_hash == current_job_hash:
             return {"status": "already_current"}
 
         try:

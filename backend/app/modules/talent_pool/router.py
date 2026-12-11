@@ -184,8 +184,30 @@ async def update_status(
     current_user: User = Depends(require_role("EMPLOYER", "ADMIN")),
     service: TalentPoolService = Depends(_get_talent_pool_service),
 ) -> TalentPoolProfileResponse:
-    """Update the status of a talent pool profile."""
-    return await service.update_status(profile_id, data)
+    """Set a CV's status for one job (``job_id``; left out, the job it is on). Anyone who may
+    manage that job; see ``TalentPoolService.update_status``."""
+    return await service.update_status(profile_id, data, current_user)
+
+
+@router.post("/{profile_id}/remove-from-pool", response_model=TalentPoolProfileResponse)
+async def remove_from_pool(
+    profile_id: uuid.UUID,
+    current_user: User = Depends(require_role("EMPLOYER", "ADMIN")),
+    service: TalentPoolService = Depends(_get_talent_pool_service),
+) -> TalentPoolProfileResponse:
+    """Take a CV out of the pool everywhere (junk, a duplicate, someone who asked to be
+    removed). The CV's company or an admin; Elevare's CVs only an admin."""
+    return await service.set_in_pool(profile_id, current_user, in_pool=False)
+
+
+@router.post("/{profile_id}/return-to-pool", response_model=TalentPoolProfileResponse)
+async def return_to_pool(
+    profile_id: uuid.UUID,
+    current_user: User = Depends(require_role("EMPLOYER", "ADMIN")),
+    service: TalentPoolService = Depends(_get_talent_pool_service),
+) -> TalentPoolProfileResponse:
+    """Undo "Remove from pool". Same people as removing."""
+    return await service.set_in_pool(profile_id, current_user, in_pool=True)
 
 
 @router.patch("/{profile_id}/email", response_model=TalentPoolProfileResponse)

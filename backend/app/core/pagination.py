@@ -60,6 +60,7 @@ async def paginate_cursor(
     cursor: str | None = None,
     limit: int = 20,
     sort_column: str | None = None,
+    sort_expression=None,
 ) -> dict:
     """Paginate a query using cursor-based (keyset) pagination.
 
@@ -73,6 +74,10 @@ async def paginate_cursor(
             When given, the keyset filter and cursor stay consistent with that
             ordering across pages; when omitted, behavior is unchanged (created_at
             desc, id desc).
+        sort_expression: Instead of ``sort_column``, a SQL expression to sort by the
+            same way, for a value that is not a column of the queried table (for
+            example a correlated subquery on another table). Its value is selected
+            alongside each row to build the cursor; the items are still the rows.
 
     Returns:
         A dict with ``items``, ``next_cursor``, ``count`` (page size), and ``total``
@@ -86,7 +91,10 @@ async def paginate_cursor(
 
     created_at_col = query.froms[0].c.created_at
     id_col = query.froms[0].c.id
-    sort_col = getattr(query.froms[0].c, sort_column) if sort_column else None
+    if sort_expression is not None:
+        sort_col = sort_expression
+    else:
+        sort_col = getattr(query.froms[0].c, sort_column) if sort_column else None
 
     if cursor:
         last_sort_value, created_at, last_id = decode_cursor(cursor)
@@ -124,8 +132,14 @@ async def paginate_cursor(
     # Fetch one extra item to detect whether a next page exists
     query = query.order_by(*order_cols).limit(limit + 1)
 
-    result = await session.execute(query)
-    items = result.scalars().all()
+    if sort_expression is not None:
+        rows = (await session.execute(query.add_columns(sort_expression))).all()
+        items = [row[0] for row in rows]
+        sort_values = [row[1] for row in rows]
+    else:
+        result = await session.execute(query)
+        items = result.scalars().all()
+        sort_values = None
 
     has_next = len(items) > limit
     if has_next:
@@ -134,7 +148,10 @@ async def paginate_cursor(
     next_cursor = None
     if has_next and items:
         last = items[-1]
-        last_sort_value = getattr(last, sort_column) if sort_column else None
+        if sort_values is not None:
+            last_sort_value = sort_values[len(items) - 1]
+        else:
+            last_sort_value = getattr(last, sort_column) if sort_column else None
         next_cursor = encode_cursor(last.created_at, last.id, last_sort_value)
 
     return {

@@ -7,6 +7,7 @@ import pytest
 from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.repository import TalentPoolRepository
 from tests.conftest import make_employer, make_job
+from tests.interviews.conftest import give_job_entries
 from tests.talent_pool.test_talent_pool_service import register_and_activate
 
 
@@ -36,7 +37,7 @@ async def _make_pool(db_session, spec, employer=None):
         )
         db_session.add(row)
         rows[key] = row
-    await db_session.flush()
+    await give_job_entries(db_session, *rows.values())  # the job's scores (plan 5B)
     return employer, job, rows
 
 

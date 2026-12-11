@@ -22,6 +22,7 @@ from app.modules.interviews.service import InterviewService
 from tests.conftest import make_employer, make_job
 
 from .conftest import (
+    give_job_entries,
     make_application,
     make_candidate_profile,
     make_candidate_user,
@@ -815,6 +816,7 @@ async def test_resolve_cv_assessment_falls_back_to_talent_pool_score_when_hash_m
         ai_fit_summary="Solid",
         ai_score_job_hash=current_hash,
     )
+    await give_job_entries(db_session, tp_profile, job_id=job.id)  # its score for the job
     await make_interview(db_session, job.id, tp_profile.id)
 
     repo = InterviewRepository(db_session)

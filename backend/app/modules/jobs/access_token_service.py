@@ -248,17 +248,26 @@ class AccessTokenService:
         from sqlalchemy import select
 
         from app.modules.ai.repository import AIRepository
-        from app.modules.talent_pool.models import TalentPoolProfiles
+        from app.modules.talent_pool.models import (
+            TalentPoolJobEntry,
+            TalentPoolProfiles,
+        )
 
         ai_repo = AIRepository(self._db)
+        # Plan 5B: each CV's score for this job is on its entry for the job.
         tp_result = await self._db.execute(
-            select(TalentPoolProfiles)
+            select(TalentPoolProfiles, TalentPoolJobEntry)
+            .join(
+                TalentPoolJobEntry,
+                (TalentPoolJobEntry.talent_pool_profile_id == TalentPoolProfiles.id)
+                & (TalentPoolJobEntry.job_id == token.job_id),
+            )
             .where(TalentPoolProfiles.sourced_for_job_id == token.job_id)
-            .where(TalentPoolProfiles.ai_score.is_not(None))
+            .where(TalentPoolJobEntry.ai_score.is_not(None))
         )
-        pool_profiles = list(tp_result.scalars().all())
+        pool_profiles = list(tp_result.all())
 
-        for profile in pool_profiles:
+        for profile, score in pool_profiles:
             parsed_data = {}
             submission = None
             if profile.parsed_submission_id:
@@ -299,16 +308,16 @@ class AccessTokenService:
                 PublicApplicantsItem(
                     initials=initials,
                     full_name=full_name,
-                    ai_score=profile.ai_score,
-                    ai_fit_summary=profile.ai_fit_summary,
-                    ai_strengths=profile.ai_strengths,
-                    ai_weaknesses=profile.ai_weaknesses,
+                    ai_score=score.ai_score,
+                    ai_fit_summary=score.ai_fit_summary,
+                    ai_strengths=score.ai_strengths,
+                    ai_weaknesses=score.ai_weaknesses,
                     cv_snippet=cv_snippet,
                     cv_download_url=cv_download_url,
                     source="external",
                     item_key=item_key(token.id, "external", profile.id),
                     created_at=profile.created_at,
-                    ai_score_computed_at=profile.ai_score_computed_at,
+                    ai_score_computed_at=score.ai_score_computed_at,
                 )
             )
 

@@ -26,6 +26,7 @@ from tests.conftest import (
     make_register_data,
     make_subscription_for,
 )
+from tests.interviews.conftest import give_job_entries
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -183,6 +184,7 @@ class TestScoreProfileAgainstJobEndpoint:
         profile = await make_sourced_profile(
             db_session, added_by=employer.id, ai_score_job_hash=current_job_hash(job)
         )
+        await give_job_entries(db_session, profile, job_id=job.id)  # its score for the job
 
         resp = await client.post(
             f"/api/v1/talent-pool/{profile.id}/score",
@@ -369,6 +371,7 @@ class TestGetJobMatchesStaleness:
         profile = await make_sourced_profile(
             db_session, added_by=employer.id, ai_score_job_hash=current_job_hash(job)
         )
+        await give_job_entries(db_session, profile, job_id=job.id)  # its score for the job
 
         async def fake_top_matches(db, job_arg, employer_id, limit=20, exclude_user_ids=None):
             # find_matches_for_job (the real code path this replaces) eager-loads
@@ -589,7 +592,7 @@ class TestWhyAProfileHasNoScore:
             db_session, added_by=employer.id, ai_score_job_hash="stale-hash"
         )
         profile.ai_score_failure = "SCORING_FAILED"
-        await db_session.flush()
+        await give_job_entries(db_session, profile, job_id=job.id)  # its result for the job
 
         resp = await client.get(
             f"/api/v1/talent-pool/{profile.id}",
@@ -600,6 +603,30 @@ class TestWhyAProfileHasNoScore:
         assert resp.status_code == 200
         assert resp.json()["ai_fit_summary"] is None  # stale, hidden
         assert resp.json()["ai_score_failure"] == "SCORING_FAILED"
+
+    @pytest.mark.asyncio
+    async def test_a_cv_that_cannot_be_read_says_so_from_any_job(self, client, db_session):
+        """Plan 5B: a failure for another job is not this job's, but an unreadable CV cannot
+        be scored for any job, so that reason shows even with no entry for the job."""
+        token, employer = await register_and_activate(client, db_session, "EMPLOYER")
+        job = make_job(employer.id, moderation_status="APPROVED")
+        db_session.add(job)
+        await db_session.flush()
+        unreadable = await make_sourced_profile(db_session, added_by=employer.id)
+        unreadable.ai_score_failure = "CV_UNREADABLE"
+        failed_elsewhere = await make_sourced_profile(db_session, added_by=employer.id)
+        failed_elsewhere.ai_score_failure = "SCORING_FAILED"
+        await db_session.flush()
+
+        def failure(profile):
+            return client.get(
+                f"/api/v1/talent-pool/{profile.id}",
+                params={"job_id": str(job.id)},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert (await failure(unreadable)).json()["ai_score_failure"] == "CV_UNREADABLE"
+        assert (await failure(failed_elsewhere)).json()["ai_score_failure"] is None
 
     @pytest.mark.asyncio
     async def test_a_failed_profile_can_be_queued_for_scoring_again(
