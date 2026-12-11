@@ -33,6 +33,16 @@ class IntroductionRequest(BaseModel):
         nullable=False,
         index=True,
     )
+    # The requester's company, stamped when the request is made: the introduction belongs to
+    # the company and keeps counting for it when the requester leaves (docs/08_DECISIONS.md,
+    # D2 extended to talent pool CVs and introductions). NULL for rows of members removed
+    # before p22_0051, which count for the requester alone.
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     job_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -104,6 +114,14 @@ class RoleNotification(BaseModel):
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
+    )
+    # The sender's company, stamped when the notification is sent (same rule as
+    # IntroductionRequest.organization_id): a candidate is told about a role once per company.
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     job_id: Mapped[uuid.UUID] = mapped_column(

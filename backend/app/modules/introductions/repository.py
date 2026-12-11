@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,17 +13,19 @@ from app.modules.introductions.enums import IntroductionStatus
 from app.modules.introductions.models import IntroductionRequest, RoleNotification
 
 
-def made_by_company(column, employer_id: uuid.UUID, organization_id: uuid.UUID | None):
-    """SQL: ``column`` (the employer on a request or notification) is this employer or anyone
-    now in their company. Introductions and role notifications belong to the company (D2,
+def made_by_company(model, employer_id: uuid.UUID, organization_id: uuid.UUID | None):
+    """SQL: the request or notification (``model`` is ``IntroductionRequest`` or
+    ``RoleNotification``) is this employer's company's. Both belong to the company (D2,
     docs/08_DECISIONS.md 2026-12-10): a colleague's accepted introduction opens the CV for
-    everyone, and a colleague's request or notification is not sent and paid for twice."""
-    if organization_id is None:
-        return column == employer_id
-    from app.modules.users.models import User
+    everyone, a colleague's request or notification is not sent and paid for twice, and they
+    stay with the company when the member who made them leaves.
 
-    colleagues = select(User.id).where(User.organization_id == organization_id)
-    return or_(column == employer_id, column.in_(colleagues))
+    The same rule as ``talent_pool.repository.owned_by``: a row stamped with a company belongs
+    to that company only; an unstamped row (a member removed before p22_0051) to its maker."""
+    mine = and_(model.organization_id.is_(None), model.employer_id == employer_id)
+    if organization_id is None:
+        return mine
+    return or_(mine, model.organization_id == organization_id)
 
 
 class IntroductionRepository:
@@ -39,15 +41,18 @@ class IntroductionRepository:
         talent_pool_profile_id: uuid.UUID,
         token: str,
         expires_at: datetime,
+        organization_id: uuid.UUID | None,
         intro_id: uuid.UUID | None = None,
     ) -> IntroductionRequest:
         """Create a new PENDING introduction request. Does NOT commit.
 
+        ``organization_id`` is the requester's company (``app.core.ownership.pool_cv_company``).
         ``intro_id`` lets the caller choose the request's id up front (so a credit
         charge can be recorded against it); left out, one is generated as usual.
         """
         row = IntroductionRequest(
             employer_id=employer_id,
+            organization_id=organization_id,
             job_id=job_id,
             talent_pool_profile_id=talent_pool_profile_id,
             status=IntroductionStatus.PENDING.value,
@@ -77,7 +82,7 @@ class IntroductionRepository:
         result = await self._db.execute(
             select(IntroductionRequest.id)
             .where(
-                made_by_company(IntroductionRequest.employer_id, employer_id, organization_id),
+                made_by_company(IntroductionRequest, employer_id, organization_id),
                 IntroductionRequest.talent_pool_profile_id == talent_pool_profile_id,
                 IntroductionRequest.status == IntroductionStatus.ACCEPTED.value,
             )
@@ -204,7 +209,7 @@ class IntroductionRepository:
         stmt = (
             select(IntroductionRequest)
             .where(
-                made_by_company(IntroductionRequest.employer_id, employer_id, organization_id),
+                made_by_company(IntroductionRequest, employer_id, organization_id),
                 IntroductionRequest.talent_pool_profile_id == talent_pool_profile_id,
                 IntroductionRequest.job_id == job_id,
                 IntroductionRequest.status == IntroductionStatus.PENDING.value,
@@ -284,7 +289,7 @@ class IntroductionRepository:
         stmt = (
             select(RoleNotification)
             .where(
-                made_by_company(RoleNotification.employer_id, employer_id, organization_id),
+                made_by_company(RoleNotification, employer_id, organization_id),
                 RoleNotification.job_id == job_id,
                 RoleNotification.talent_pool_profile_id == talent_pool_profile_id,
             )
@@ -299,10 +304,12 @@ class IntroductionRepository:
         employer_id: uuid.UUID,
         job_id: uuid.UUID,
         talent_pool_profile_id: uuid.UUID,
+        organization_id: uuid.UUID | None,
     ) -> RoleNotification:
         """Record that this candidate was notified about this role. Does NOT commit."""
         row = RoleNotification(
             employer_id=employer_id,
+            organization_id=organization_id,
             job_id=job_id,
             talent_pool_profile_id=talent_pool_profile_id,
         )

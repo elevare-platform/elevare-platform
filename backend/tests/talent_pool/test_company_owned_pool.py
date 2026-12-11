@@ -75,6 +75,7 @@ def intro(employer, job, profile, status=IntroductionStatus.PENDING.value):
 
     return IntroductionRequest(
         employer_id=employer.id,
+        organization_id=pool_cv_company(employer),  # stamped like a real request
         job_id=job.id,
         talent_pool_profile_id=profile.id,
         status=status,
@@ -292,6 +293,83 @@ async def test_a_candidate_is_told_about_a_role_once_per_company(db_session):
     assert first["status"] == "sent" and second["status"] == "already_sent"
     assert sent.delay.call_count == 1
     assert status["notified"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_stamped_with_the_requesters_company(db_session):
+    owner, organization = await company(db_session)
+    admin = await an_admin(db_session)
+    profile = await cv(db_session, admin)
+    job = await a_job(db_session, owner)
+    await CreditsService(db_session).grant(organization.id, amount=3)
+
+    with patch("app.modules.introductions.tasks.send_introduction_request_admin_email", MagicMock()):
+        result = await IntroductionService(db_session).request_introduction(
+            employer_id=owner.id, job_id=job.id, talent_pool_profile_id=profile.id
+        )
+
+    stored = await db_session.get(IntroductionRequest, result.id)
+    assert stored.organization_id == organization.id
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_introduction_stays_with_the_company_when_the_requester_leaves(db_session):
+    owner, organization = await company(db_session)
+    colleague = await colleague_of(db_session, organization)
+    admin = await an_admin(db_session)
+    profile = await cv(db_session, admin)
+    job = await a_job(db_session, owner)
+    db_session.add(intro(owner, job, profile, IntroductionStatus.ACCEPTED.value))
+    owner.organization_id = None  # removed from the company
+    await db_session.flush()
+    repo = IntroductionRepository(db_session)
+
+    assert await repo.has_accepted_introduction(
+        employer_id=colleague.id, talent_pool_profile_id=profile.id, organization_id=organization.id
+    )
+    assert not await repo.has_accepted_introduction(
+        employer_id=owner.id, talent_pool_profile_id=profile.id, organization_id=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unstamped_introduction_counts_for_its_requester_alone(db_session):
+    owner, organization = await company(db_session)
+    colleague = await colleague_of(db_session, organization)
+    admin = await an_admin(db_session)
+    profile = await cv(db_session, admin)
+    job = await a_job(db_session, owner)
+    old = intro(owner, job, profile, IntroductionStatus.ACCEPTED.value)
+    old.organization_id = None  # a member removed before p22_0051
+    db_session.add(old)
+    await db_session.flush()
+    repo = IntroductionRepository(db_session)
+
+    assert await repo.has_accepted_introduction(
+        employer_id=owner.id, talent_pool_profile_id=profile.id, organization_id=organization.id
+    )
+    assert not await repo.has_accepted_introduction(
+        employer_id=colleague.id, talent_pool_profile_id=profile.id, organization_id=organization.id
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_role_notification_stays_with_the_company_when_the_sender_leaves(db_session):
+    owner, organization = await company(db_session)
+    colleague = await colleague_of(db_session, organization)
+    profile = await cv(db_session, owner)
+    job = await a_job(db_session, colleague)
+    service = IntroductionService(db_session)
+    sent = MagicMock()
+
+    with patch("app.modules.introductions.tasks.send_role_notification_email", sent):
+        await service.notify_own_sourced(owner.id, job.id, profile.id)
+        owner.organization_id = None  # removed from the company
+        await db_session.flush()
+        again = await service.notify_own_sourced(colleague.id, job.id, profile.id)
+
+    assert again["status"] == "already_sent"
+    assert sent.delay.call_count == 1
 
 
 # Uploads
