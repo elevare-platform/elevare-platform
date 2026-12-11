@@ -37,7 +37,7 @@ from app.modules.applications.repository import ApplicationRepository
 from app.modules.candidates.repository import CandidateRepository
 from app.modules.jobs.repository import JobRepository
 from app.modules.talent_pool.models import TalentPoolProfiles
-from app.modules.talent_pool.repository import TalentPoolRepository
+from app.modules.talent_pool.repository import TalentPoolRepository, still_in_pool
 
 logger = logging.getLogger(__name__)
 
@@ -2182,6 +2182,7 @@ async def _notify_employer_new_matches(
             TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
         )
         .where(TalentPoolProfiles.profile_embedding.is_not(None))
+        .where(still_in_pool())  # the matches list does not show a removed CV
         .where(
             (TalentPoolProfiles.candidate_profile_id.is_not(None))
             | (ParsedCVSubmission.parse_status == CVParsingStatus.COMPLETED.value)
