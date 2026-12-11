@@ -297,20 +297,20 @@ async def get_new_matches_count(
     job_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("EMPLOYER", "ADMIN")),
+    service: TalentPoolService = Depends(_get_talent_pool_service),
 ) -> dict:
     """Return the number of new (unseen) matches for a job without consuming them.
 
     Use this to power the badge on the AI Recruiter tab before the employer opens it.
+    Only for a job the user may manage (404 otherwise; an admin: any job).
     Professional+ like the matches themselves, so a Starter company gets no hint of them.
     """
     from app.modules.billing.service import BillingService
-    from app.modules.notifications.match_repository import MatchNotificationRepository
 
     if current_user.role != "ADMIN":
         await BillingService(db).assert_professional_or_above(current_user.organization_id)
 
-    repo = MatchNotificationRepository(db)
-    count = await repo.count_new_for_job(job_id)
+    count = await service.new_matches_count(job_id, current_user)
     return {"job_id": str(job_id), "new_count": count}
 
 

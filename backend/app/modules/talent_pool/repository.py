@@ -191,6 +191,19 @@ class TalentPoolRepository:
         )
         return (await self._db.execute(stmt)).scalar_one_or_none() is not None
 
+    async def candidate_shares_cv(self, profile: TalentPoolProfiles) -> bool:
+        """Whether this is a registered candidate's row and they agreed to share their CV with
+        employers (what ``measure_matches_for_job`` requires to show them)."""
+        if profile.candidate_profile_id is None:
+            return False
+        return bool(
+            await self._db.scalar(
+                select(CandidateProfile.cv_sharing_consent).where(
+                    CandidateProfile.id == profile.candidate_profile_id
+                )
+            )
+        )
+
     async def find_interview_invite(
         self, employer_id: uuid.UUID, email: str
     ) -> uuid.UUID | None:

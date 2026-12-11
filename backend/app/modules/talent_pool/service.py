@@ -581,6 +581,16 @@ class TalentPoolService:
             current_user.id, is_admin, baseline, job_id, viewer_org_id=current_user.organization_id
         )
 
+    async def new_matches_count(self, job_id: uuid.UUID, current_user: User) -> int:
+        """How many Talent Matches of a job nobody has looked at yet. 404 for a job the user may
+        not manage (an admin: any job)."""
+        from app.modules.notifications.match_repository import (
+            MatchNotificationRepository,
+        )
+
+        await self._require_job_access(current_user, job_id)
+        return await MatchNotificationRepository(self._db).count_new_for_job(job_id)
+
     async def mark_seen(self, profile_id: uuid.UUID, current_user: User) -> None:
         """The employer opened this CV. Only a CV they could see in the list can be marked, so
         the answer never reveals whether someone else's CV exists. Safe to repeat."""
@@ -794,8 +804,8 @@ class TalentPoolService:
         pipeline. The CV-wide "remove from the pool" is ``set_in_pool``.
 
         Sends a shortlist notification email when the status becomes SHORTLISTED, only to a
-        candidate the company may contact: its own upload, a registered candidate, or any for
-        an admin. Never for Elevare's CV, whose contact goes through an introduction.
+        candidate the company may contact: its own upload, a registered candidate who shares
+        their CV, or any for an admin. Never for Elevare's CV, whose contact goes through an introduction.
         """
         if data.status not in job_entries.PER_JOB_STATUSES:
             raise ValidationException(
@@ -804,8 +814,11 @@ class TalentPoolService:
 
         is_admin = current_user.role == UserRole.ADMIN.value
         profile = await self._repo.get_by_id(profile_id)
+        # A registered candidate is there for an employer only while they agree to share their
+        # CV, the rule Talent Matches shows them by.
+        consented = profile is not None and await self._repo.candidate_shares_cv(profile)
         if profile is None or not (
-            profile.candidate_profile_id is not None
+            consented
             or await self._repo.visible_profile_exists(
                 profile_id, current_user.id, is_admin, current_user.organization_id
             )
@@ -828,7 +841,7 @@ class TalentPoolService:
 
         may_contact = (
             is_admin
-            or profile.candidate_profile_id is not None
+            or consented
             or owns_pool_cv(current_user, profile)
         )
         if became_shortlisted and may_contact:
