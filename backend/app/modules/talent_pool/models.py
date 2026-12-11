@@ -76,6 +76,17 @@ class TalentPoolProfiles(BaseModel):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=False,
     )
+    # The company the CV belongs to: the uploading employer's company, stamped when the row is
+    # made (app.core.ownership.pool_cv_company). NULL for Elevare's CVs and candidates' own rows,
+    # and for CVs whose uploader was removed from their company before this column existed.
+    # A CV with a company belongs to that company only, and stays with it when the member who
+    # uploaded it leaves (docs/08_DECISIONS.md, 2026-12-10, D2 extended to talent pool CVs).
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     status: Mapped[str] = mapped_column(
         String(
             20

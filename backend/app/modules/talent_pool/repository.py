@@ -16,6 +16,18 @@ from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.users.enums import UserRole
 
 
+def owned_by(viewer_id: uuid.UUID, viewer_org_id: uuid.UUID | None):
+    """SQL: the CV is the viewer's company's own upload. The Python twin is
+    ``app.core.ownership.owns_pool_cv``; keep the two the same."""
+    mine = sa.and_(
+        TalentPoolProfiles.organization_id.is_(None),
+        TalentPoolProfiles.added_by == viewer_id,
+    )
+    if viewer_org_id is None:
+        return mine
+    return sa.or_(mine, TalentPoolProfiles.organization_id == viewer_org_id)
+
+
 class TalentPoolRepository:
     """Handles all database operations for TalentPoolProfiles."""
 
@@ -60,14 +72,18 @@ class TalentPoolRepository:
         return result.scalar_one_or_none()
 
     @staticmethod
-    def _visible_to(stmt, viewer_id: uuid.UUID | None, is_admin: bool):
-        """Non-admins see only the entries they uploaded and the ones admins added; admins see
-        everything. An email typed in only to send an interview to has no CV and is never part
-        of the Talent Pool page."""
+    def _visible_to(
+        stmt,
+        viewer_id: uuid.UUID | None,
+        is_admin: bool,
+        viewer_org_id: uuid.UUID | None = None,
+    ):
+        """Non-admins see their company's uploads (``owned_by``) and the ones admins added;
+        admins see everything. An email typed in only to send an interview to has no CV and is
+        never part of the Talent Pool page."""
         if not is_admin and viewer_id:
             from sqlalchemy import or_
 
-            from app.modules.users.enums import UserRole
             from app.modules.users.models import User as UserModel
 
             # Subquery: is the added_by user an admin?
@@ -78,12 +94,7 @@ class TalentPoolRepository:
                 .correlate(TalentPoolProfiles)
                 .exists()
             )
-            stmt = stmt.where(
-                or_(
-                    TalentPoolProfiles.added_by == viewer_id,
-                    admin_subq,
-                )
-            )
+            stmt = stmt.where(or_(owned_by(viewer_id, viewer_org_id), admin_subq))
         return stmt.where(TalentPoolProfiles.source != SourceType.INTERVIEW_INVITE.value)
 
     @staticmethod
@@ -106,11 +117,17 @@ class TalentPoolRepository:
         is_admin: bool,
         baseline: datetime,
         job_id: uuid.UUID | None = None,
+        viewer_org_id: uuid.UUID | None = None,
     ) -> int:
         """How many CVs the viewer can see that were added after their baseline and not opened;
         only those sourced for ``job_id`` when it is given (the job's Pipeline tab)."""
         stmt = self._only_unseen(
-            self._visible_to(select(func.count()).select_from(TalentPoolProfiles), viewer_id, is_admin),
+            self._visible_to(
+                select(func.count()).select_from(TalentPoolProfiles),
+                viewer_id,
+                is_admin,
+                viewer_org_id,
+            ),
             viewer_id,
             baseline,
         )
@@ -119,11 +136,18 @@ class TalentPoolRepository:
         return (await self._db.execute(stmt)).scalar_one()
 
     async def visible_profile_exists(
-        self, profile_id: uuid.UUID, viewer_id: uuid.UUID, is_admin: bool
+        self,
+        profile_id: uuid.UUID,
+        viewer_id: uuid.UUID,
+        is_admin: bool,
+        viewer_org_id: uuid.UUID | None = None,
     ) -> bool:
         """Whether this CV is one the viewer may see (the same rule as the list)."""
         stmt = self._visible_to(
-            select(TalentPoolProfiles.id).where(TalentPoolProfiles.id == profile_id), viewer_id, is_admin
+            select(TalentPoolProfiles.id).where(TalentPoolProfiles.id == profile_id),
+            viewer_id,
+            is_admin,
+            viewer_org_id,
         )
         return (await self._db.execute(stmt)).scalar_one_or_none() is not None
 
@@ -174,16 +198,17 @@ class TalentPoolRepository:
         min_score: int | None = None,
         sort: str | None = None,
         unseen_since: datetime | None = None,
+        viewer_org_id: uuid.UUID | None = None,
     ) -> dict:
         """Return paginated talent pool profiles with optional filters.
 
-        Non-admins only see entries they uploaded or entries added by admins.
+        Non-admins only see their company's uploads or entries added by admins.
         When ``job_id`` is provided, results are ordered by ai_score descending.
         ``unseen_since`` (the viewer's baseline) keeps only the CVs added after it that the
         viewer has not opened.
         """
 
-        stmt = self._visible_to(select(TalentPoolProfiles), viewer_id, is_admin)
+        stmt = self._visible_to(select(TalentPoolProfiles), viewer_id, is_admin, viewer_org_id)
         if unseen_since is not None and viewer_id:
             stmt = self._only_unseen(stmt, viewer_id, unseen_since)
 
@@ -239,6 +264,7 @@ class TalentPoolRepository:
         job_embedding: list[float],
         employer_id: uuid.UUID,
         exclude_user_ids: list[uuid.UUID],
+        organization_id: uuid.UUID | None = None,
     ) -> list[tuple[uuid.UUID, float, list[str]]]:
         """Every talent pool profile that may match this job, as (id, distance, skills).
 
@@ -306,7 +332,7 @@ class TalentPoolRepository:
                     sa.and_(
                         TalentPoolProfiles.candidate_profile_id.is_(None),
                         sa.or_(
-                            TalentPoolProfiles.added_by == employer_id,
+                            owned_by(employer_id, organization_id),
                             admin_subq,
                         ),
                         ParsedCVSubmission.parse_status
@@ -357,6 +383,7 @@ class TalentPoolRepository:
         employer_id: uuid.UUID,
         query_embedding: list[float] | None = None,
         limit: int = 50,
+        organization_id: uuid.UUID | None = None,
     ) -> list[tuple[TalentPoolProfiles, float | None]]:
         """Return talent pool profiles for employer-facing candidate search.
 
@@ -415,7 +442,7 @@ class TalentPoolRepository:
                     sa.and_(
                         TalentPoolProfiles.candidate_profile_id.is_(None),
                         sa.or_(
-                            TalentPoolProfiles.added_by == employer_id,
+                            owned_by(employer_id, organization_id),
                             admin_subq,
                         ),
                         ParsedCVSubmission.parse_status

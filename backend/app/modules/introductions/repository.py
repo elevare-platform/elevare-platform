@@ -5,12 +5,25 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.modules.introductions.enums import IntroductionStatus
 from app.modules.introductions.models import IntroductionRequest, RoleNotification
+
+
+def made_by_company(column, employer_id: uuid.UUID, organization_id: uuid.UUID | None):
+    """SQL: ``column`` (the employer on a request or notification) is this employer or anyone
+    now in their company. Introductions and role notifications belong to the company (D2,
+    docs/08_DECISIONS.md 2026-12-10): a colleague's accepted introduction opens the CV for
+    everyone, and a colleague's request or notification is not sent and paid for twice."""
+    if organization_id is None:
+        return column == employer_id
+    from app.modules.users.models import User
+
+    colleagues = select(User.id).where(User.organization_id == organization_id)
+    return or_(column == employer_id, column.in_(colleagues))
 
 
 class IntroductionRepository:
@@ -47,11 +60,15 @@ class IntroductionRepository:
         return row
 
     async def has_accepted_introduction(
-        self, *, employer_id: uuid.UUID, talent_pool_profile_id: uuid.UUID
+        self,
+        *,
+        employer_id: uuid.UUID,
+        talent_pool_profile_id: uuid.UUID,
+        organization_id: uuid.UUID | None,
     ) -> bool:
-        """Has this employer ever had an introduction to this candidate
-        accepted, from any job — an acceptance is the candidate agreeing to
-        be introduced to this employer, not to one specific posting.
+        """Has this employer, or anyone in their company, ever had an introduction to this
+        candidate accepted, from any job — an acceptance is the candidate agreeing to be
+        introduced to the company, not to one specific posting or one colleague.
 
         Shared by every surface that needs to decide "show View CV or show
         Request Introduction" for a sourced candidate: Candidate Search,
@@ -60,7 +77,7 @@ class IntroductionRepository:
         result = await self._db.execute(
             select(IntroductionRequest.id)
             .where(
-                IntroductionRequest.employer_id == employer_id,
+                made_by_company(IntroductionRequest.employer_id, employer_id, organization_id),
                 IntroductionRequest.talent_pool_profile_id == talent_pool_profile_id,
                 IntroductionRequest.status == IntroductionStatus.ACCEPTED.value,
             )
@@ -180,13 +197,19 @@ class IntroductionRepository:
         employer_id: uuid.UUID,
         talent_pool_profile_id: uuid.UUID,
         job_id: uuid.UUID,
+        organization_id: uuid.UUID | None,
     ) -> IntroductionRequest | None:
-        """Return an active PENDING request for this employer+profile+job, if any."""
-        stmt = select(IntroductionRequest).where(
-            IntroductionRequest.employer_id == employer_id,
-            IntroductionRequest.talent_pool_profile_id == talent_pool_profile_id,
-            IntroductionRequest.job_id == job_id,
-            IntroductionRequest.status == IntroductionStatus.PENDING.value,
+        """Return an active PENDING request for this profile+job made by this employer or a
+        colleague, if any."""
+        stmt = (
+            select(IntroductionRequest)
+            .where(
+                made_by_company(IntroductionRequest.employer_id, employer_id, organization_id),
+                IntroductionRequest.talent_pool_profile_id == talent_pool_profile_id,
+                IntroductionRequest.job_id == job_id,
+                IntroductionRequest.status == IntroductionStatus.PENDING.value,
+            )
+            .limit(1)
         )
         result = await self._db.execute(stmt)
         return result.scalar_one_or_none()
@@ -254,12 +277,19 @@ class IntroductionRepository:
         employer_id: uuid.UUID,
         job_id: uuid.UUID,
         talent_pool_profile_id: uuid.UUID,
+        organization_id: uuid.UUID | None,
     ) -> RoleNotification | None:
-        """Return the existing notification for this employer+job+profile, if any."""
-        stmt = select(RoleNotification).where(
-            RoleNotification.employer_id == employer_id,
-            RoleNotification.job_id == job_id,
-            RoleNotification.talent_pool_profile_id == talent_pool_profile_id,
+        """Return the existing notification for this job+profile sent by this employer or a
+        colleague, if any (the candidate is told about a role once, not once per colleague)."""
+        stmt = (
+            select(RoleNotification)
+            .where(
+                made_by_company(RoleNotification.employer_id, employer_id, organization_id),
+                RoleNotification.job_id == job_id,
+                RoleNotification.talent_pool_profile_id == talent_pool_profile_id,
+            )
+            .order_by(RoleNotification.created_at)
+            .limit(1)
         )
         result = await self._db.execute(stmt)
         return result.scalar_one_or_none()

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.celery_app import celery
 from app.core.config import settings
+from app.core.ownership import pool_cv_company
 from app.modules.ingestion.adapters.base import MailLoginError
 from app.modules.ingestion.enums import (
     STALE_RUN_TIMEOUT,
@@ -715,6 +716,7 @@ async def _process_attachment(
         integration.provider if integration else ""
     )
     source_note = f"{source_label} — {sender_email} · message {message_id}"
+    company_id = None  # the owner's company, stamped on the profile (D2)
 
     if not owner_id:
         # Nobody to own a profile: only the parse is kept. Nothing to scope by, so a CV
@@ -724,6 +726,7 @@ async def _process_attachment(
     else:
         owner = await db.get(User, owner_id)
         owner_is_admin = bool(owner and owner.role == UserRole.ADMIN.value)
+        company_id = pool_cv_company(owner) if owner else None
 
         # Same rule as an upload by hand (talent_pool/dedupe.py): only what this owner can see
         # counts, whether or not the earlier copy has finished parsing or been stored.
@@ -746,8 +749,10 @@ async def _process_attachment(
             logger.info("Skipped a CV from message %s: the person has an account", message_id)
             return "deduplicated"
 
-        found = await dedupe.find_in_scope(db, cv_hash, owner_id, owner_is_admin, email=cv_email)
-        decision = dedupe.decide(found, sourced_for_job_id, owner_id)
+        found = await dedupe.find_in_scope(
+            db, cv_hash, owner_id, owner_is_admin, email=cv_email, owner_org_id=company_id
+        )
+        decision = dedupe.decide(found, sourced_for_job_id, owner_id, company_id)
         if decision.action == "duplicate":
             await db.commit()  # ends the transaction and the lock
             return "deduplicated"
@@ -776,6 +781,7 @@ async def _process_attachment(
                 source_note=source_note,
                 sourced_for_job_id=sourced_for_job_id,
                 added_by=owner_id,
+                organization_id=company_id,
             )
             db.add(profile)
             await db.commit()
@@ -802,6 +808,7 @@ async def _process_attachment(
                 source_note=source_note,
                 sourced_for_job_id=sourced_for_job_id,
                 added_by=owner_id,
+                organization_id=company_id,
             )
         )
         # Commit the submission and its profile together BEFORE the slow upload below: this

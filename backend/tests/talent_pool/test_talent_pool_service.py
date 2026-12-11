@@ -394,7 +394,7 @@ class TestGetJobMatchesStaleness:
         )
 
         service = TalentPoolService(db_session, cv_service=None)
-        result = await service.get_job_matches(job_id=job.id, employer_id=employer.id)
+        result = await service.get_job_matches(job_id=job.id, current_user=employer)
 
         assert len(result.items) == 1
         assert result.items[0].ai_fit_summary == profile.ai_fit_summary
@@ -441,7 +441,7 @@ class TestGetJobMatchesStaleness:
         )
 
         service = TalentPoolService(db_session, cv_service=None)
-        result = await service.get_job_matches(job_id=job.id, employer_id=employer.id)
+        result = await service.get_job_matches(job_id=job.id, current_user=employer)
 
         assert len(result.items) == 1
         assert result.items[0].ai_fit_summary is None

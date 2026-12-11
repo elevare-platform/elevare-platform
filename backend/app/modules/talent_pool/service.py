@@ -17,6 +17,7 @@ from app.core.exceptions import (
     SubmissionNotFound,
     ValidationException,
 )
+from app.core.ownership import owns_pool_cv, pool_cv_company
 from app.modules.ai.cv_parsing_service import CVParsingService
 from app.modules.ai.repository import AIRepository
 from app.modules.ai.tasks import score_talent_pool_profile_task
@@ -149,16 +150,25 @@ async def get_top_matches_for_job(
     floor of 40 (with a CV whose skills share none of the job's halved) left a handful of
     matches out of thousands on production.
 
+    ``employer_id`` is the job's owner: their company's own CVs are included (D2), plus
+    Elevare's and consenting candidates.
+
     Returns list of (profile, final_score, matched_skills) sorted by final_score descending.
     matched_skills is the intersection of candidate skills and job.required_skills (max 3).
     """
+    from sqlalchemy import select
+
     from app.modules.ai.scoring_service import compute_skill_overlap_modulator
 
+    organization_id = (
+        await db.execute(select(User.organization_id).where(User.id == employer_id))
+    ).scalar_one_or_none()
     repo = TalentPoolRepository(db)
     measured = await repo.measure_matches_for_job(
         job_embedding=job.job_embedding,
         employer_id=employer_id,
         exclude_user_ids=exclude_user_ids or [],
+        organization_id=organization_id,
     )
 
     job_skills_lower = {s.lower() for s in (job.required_skills or [])}
@@ -347,10 +357,11 @@ class TalentPoolService:
                 await self._db.commit()
                 return _Added("registered", own, None)
 
+        company_id = pool_cv_company(current_user)
         found = await dedupe.find_in_scope(
-            self._db, cv_hash, current_user.id, is_admin, email=email
+            self._db, cv_hash, current_user.id, is_admin, email=email, owner_org_id=company_id
         )
-        decision = dedupe.decide(found, job_id, current_user.id)
+        decision = dedupe.decide(found, job_id, current_user.id, company_id)
 
         if decision.action == "duplicate":
             await self._db.commit()  # nothing changed; this ends the transaction and the lock
@@ -376,6 +387,7 @@ class TalentPoolService:
                 "source_note": data.source_note,
                 "sourced_for_job_id": data.sourced_for_job_id,
                 "added_by": current_user.id,
+                "organization_id": company_id,
                 "status": TalentPoolStatus.NEW.value,
             }
         )
@@ -494,6 +506,7 @@ class TalentPoolService:
             min_score=min_score,
             added_within_days=added_within_days,
             unseen_since=baseline if (unseen and baseline is not None) else None,
+            viewer_org_id=current_user.organization_id,
         )
         opened = await seen.opened_profile_ids(
             current_user.id, [profile.id for profile in result["items"]]
@@ -514,7 +527,7 @@ class TalentPoolService:
                 baseline is not None and profile.created_at > baseline and profile.id not in opened
             )
 
-            is_owner = profile.added_by == current_user.id
+            is_owner = owns_pool_cv(current_user, profile)
             if profile.candidate_profile_id is not None:
                 resp.ownership = "self_registered"
                 resp.has_cv_access = True
@@ -527,7 +540,9 @@ class TalentPoolService:
             else:
                 resp.ownership = "admin_sourced"
                 resp.has_cv_access = await intro_repo.has_accepted_introduction(
-                    employer_id=current_user.id, talent_pool_profile_id=profile.id
+                    employer_id=current_user.id,
+                    talent_pool_profile_id=profile.id,
+                    organization_id=current_user.organization_id,
                 )
                 if not resp.has_cv_access:
                     # Elevare's CV: the contact details are what the introduction gives, once
@@ -548,13 +563,17 @@ class TalentPoolService:
         await self._db.commit()  # the baseline is made the first time
         if baseline is None:  # the markers cannot be kept yet (migration pending)
             return 0
-        return await self._repo.count_unseen(current_user.id, is_admin, baseline, job_id)
+        return await self._repo.count_unseen(
+            current_user.id, is_admin, baseline, job_id, viewer_org_id=current_user.organization_id
+        )
 
     async def mark_seen(self, profile_id: uuid.UUID, current_user: User) -> None:
         """The employer opened this CV. Only a CV they could see in the list can be marked, so
         the answer never reveals whether someone else's CV exists. Safe to repeat."""
         is_admin = current_user.role == UserRole.ADMIN.value
-        if not await self._repo.visible_profile_exists(profile_id, current_user.id, is_admin):
+        if not await self._repo.visible_profile_exists(
+            profile_id, current_user.id, is_admin, viewer_org_id=current_user.organization_id
+        ):
             raise ProfileNotFoundException()
         await SeenService(self._db).mark_profile_opened(current_user.id, profile_id)
         await self._db.commit()
@@ -655,13 +674,10 @@ class TalentPoolService:
         Shared by ``get_profile`` (read) and ``update_email`` (write) — the
         same access rule applies to viewing a sourced CV and mutating its
         contact details, so both must check it, not just the read path.
-        Entitled: sourced it themselves, an admin, or holds an ACCEPTED
+        Entitled: their company sourced it, an admin, or they or a colleague hold an ACCEPTED
         introduction for this candidate (from any job).
         """
-        from sqlalchemy import select
-
-        from app.modules.introductions.enums import IntroductionStatus
-        from app.modules.introductions.models import IntroductionRequest
+        from app.modules.introductions.repository import IntroductionRepository
 
         if profile.candidate_profile_id is not None:
             raise PermissionDeniedException(
@@ -669,20 +685,13 @@ class TalentPoolService:
             )
 
         is_admin = current_user.role == UserRole.ADMIN.value
-        is_owner = profile.added_by == current_user.id
-
-        entitled = is_admin or is_owner
+        entitled = is_admin or owns_pool_cv(current_user, profile)
         if not entitled:
-            accepted = await self._db.execute(
-                select(IntroductionRequest.id)
-                .where(
-                    IntroductionRequest.employer_id == current_user.id,
-                    IntroductionRequest.talent_pool_profile_id == profile.id,
-                    IntroductionRequest.status == IntroductionStatus.ACCEPTED.value,
-                )
-                .limit(1)
+            entitled = await IntroductionRepository(self._db).has_accepted_introduction(
+                employer_id=current_user.id,
+                talent_pool_profile_id=profile.id,
+                organization_id=current_user.organization_id,
             )
-            entitled = accepted.scalar_one_or_none() is not None
 
         if not entitled:
             raise PermissionDeniedException(
@@ -757,15 +766,10 @@ class TalentPoolService:
         )
 
     async def _may_edit_name(self, profile, current_user: User) -> bool:
-        """An admin, the person who sourced the profile, or anyone in that person's company."""
+        """An admin, or anyone in the company the CV belongs to (``owns_pool_cv``)."""
         if current_user.role == UserRole.ADMIN.value:
             return True
-        if profile.added_by == current_user.id:
-            return True
-        if current_user.organization_id is None:
-            return False
-        owner = await UserRepository(self._db).get_user_by_id(profile.added_by)
-        return owner is not None and owner.organization_id == current_user.organization_id
+        return owns_pool_cv(current_user, profile)
 
     async def update_status(
         self,
@@ -956,14 +960,20 @@ class TalentPoolService:
     async def get_job_matches(
         self,
         job_id: uuid.UUID,
-        employer_id: uuid.UUID,
+        current_user: User,
         limit: int = 20,
-        is_admin: bool = False,
     ) -> "TalentMatchListResponse":
-        """Return AI-matched talent pool profiles for a job, ranked by embedding similarity."""
+        """Return AI-matched talent pool profiles for a job, ranked by embedding similarity.
+
+        Open to anyone who may manage the job (its owner or a colleague, D2) and to admins.
+        The CVs, and which of them are the company's own, are judged for the job's company, so
+        every colleague (and an admin checking the job) sees the same list.
+        """
+        from app.core.ownership import can_manage_job
         from app.core.storage import get_storage_service
         from app.modules.ai.scoring_service import hash_job_scoring_inputs
         from app.modules.applications.repository import ApplicationRepository
+        from app.modules.introductions.repository import IntroductionRepository
         from app.modules.jobs.schemas import build_full_description
         from app.modules.notifications.match_repository import (
             MatchNotificationRepository,
@@ -981,9 +991,12 @@ class TalentPoolService:
         if not job:
             raise JobNotFoundError()
 
-        # Admins can view matches for any job; employers only their own
-        if job.employer_id != employer_id and not is_admin:
+        # Admins can view matches for any job; employers their company's
+        is_admin = current_user.role == UserRole.ADMIN.value
+        if not is_admin and not can_manage_job(current_user, job):
             raise PermissionDeniedException()
+        owner = job.employer
+        employer_id = job.employer_id
 
         if job.job_embedding is None:
             raise ValidationException(
@@ -1026,7 +1039,7 @@ class TalentPoolService:
             fields = await resolve_match_display_fields(self._db, profile, employer_id)
             if profile.candidate_profile_id:
                 ownership = "self_registered"
-            elif profile.added_by == employer_id:
+            elif owner is not None and owns_pool_cv(owner, profile):
                 ownership = "own_sourced"
             else:
                 ownership = "admin_sourced"
@@ -1051,30 +1064,24 @@ class TalentPoolService:
             cv_download_url: str | None = None
 
             if ownership == "own_sourced":
-                # Employer owns this CV — always provide the download URL
+                # The company owns this CV — always provide the download URL
                 if profile.parsed_submission and profile.parsed_submission.r2_key:
                     cv_download_url = await storage_service.generate_presigned_url(
                         profile.parsed_submission.r2_key,
                         expires_seconds=600,
                     )
             elif ownership == "admin_sourced":
-                # Only unlock URL if an accepted introduction exists for this employer+profile
-                from sqlalchemy import select
-
-                from app.modules.introductions.enums import IntroductionStatus
-                from app.modules.introductions.models import IntroductionRequest
-
-                accepted = await self._db.execute(
-                    select(IntroductionRequest.id)
-                    .where(
-                        IntroductionRequest.employer_id == employer_id,
-                        IntroductionRequest.talent_pool_profile_id == profile.id,
-                        IntroductionRequest.status == IntroductionStatus.ACCEPTED.value,
-                    )
-                    .limit(1)
+                # Only unlock the URL for an admin, or once the candidate accepted an
+                # introduction from anyone in the job's company
+                unlocked = is_admin or await IntroductionRepository(
+                    self._db
+                ).has_accepted_introduction(
+                    employer_id=employer_id,
+                    talent_pool_profile_id=profile.id,
+                    organization_id=owner.organization_id if owner is not None else None,
                 )
                 if (
-                    accepted.scalar_one_or_none()
+                    unlocked
                     and profile.parsed_submission
                     and profile.parsed_submission.r2_key
                 ):

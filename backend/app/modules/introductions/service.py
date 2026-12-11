@@ -18,6 +18,7 @@ from app.core.exceptions import (
     PermissionDeniedException,
     ValidationException,
 )
+from app.core.ownership import can_manage_job, owns_pool_cv
 from app.modules.credits.service import CreditsService
 from app.modules.introductions.enums import IntroductionStatus
 from app.modules.introductions.repository import IntroductionRepository
@@ -95,6 +96,26 @@ class IntroductionService:
         )
         return result.scalar_one()
 
+    async def _job_for(self, employer: User | None, job_id: uuid.UUID):
+        """The job, if ``employer`` may act on it (its owner or a colleague, D2)."""
+        job = await JobRepository(self._db).get_by_id(job_id)
+        if not job:
+            raise JobNotFoundError()
+        if employer is None or not can_manage_job(employer, job):
+            raise PermissionDeniedException("You do not own this job")
+        return job
+
+    async def _lock_profile(self, talent_pool_profile_id: uuid.UUID) -> None:
+        """Hold the CV's row until the commit, so two clicks (or two colleagues) checking for
+        an earlier request at the same moment cannot both send one, and pay twice."""
+        from app.modules.talent_pool.models import TalentPoolProfiles
+
+        await self._db.execute(
+            select(TalentPoolProfiles.id)
+            .where(TalentPoolProfiles.id == talent_pool_profile_id)
+            .with_for_update()
+        )
+
     async def request_introduction(
         self,
         employer_id: uuid.UUID,
@@ -102,26 +123,34 @@ class IntroductionService:
         talent_pool_profile_id: uuid.UUID,
     ) -> IntroductionRequestResponse:
         """Create an introduction request, deduct 1 credit, dispatch email task. Commits."""
-        job_repo = JobRepository(self._db)
-        job = await job_repo.get_by_id(job_id)
-        if not job:
-            raise JobNotFoundError()
-        if job.employer_id != employer_id:
-            raise PermissionDeniedException("You do not own this job")
+        employer = await self._db.get(User, employer_id)
+        job = await self._job_for(employer, job_id)
 
         tp_repo = TalentPoolRepository(self._db)
         profile = await tp_repo.get_by_id_joined_with_other_data(talent_pool_profile_id)
         if not profile:
             raise NotFoundException("Talent pool profile not found")
 
+        await self._lock_profile(talent_pool_profile_id)
         existing = await self._repo.get_pending_for_profile(
             employer_id=employer_id,
             talent_pool_profile_id=talent_pool_profile_id,
             job_id=job_id,
+            organization_id=employer.organization_id,
         )
         if existing:
             raise ValidationException(
                 "An introduction request is already pending for this candidate"
+            )
+        if await self._repo.has_accepted_introduction(
+            employer_id=employer_id,
+            talent_pool_profile_id=talent_pool_profile_id,
+            organization_id=employer.organization_id,
+        ):
+            # Accepted once, for any job and by anyone in the company: the candidate's details
+            # are already open to every member, so another credit buys nothing.
+            raise ValidationException(
+                "This candidate already accepted an introduction to your company"
             )
 
         # Ownership determines who this request routes to. Mirrors the
@@ -138,7 +167,7 @@ class IntroductionService:
                 if profile.candidate_profile and profile.candidate_profile.user
                 else None
             )
-        elif profile.added_by == employer_id:
+        elif owns_pool_cv(employer, profile):
             raise ValidationException(
                 "This candidate is already in your Talent Pipeline — use "
                 "'Notify for this role' instead of Request Introduction."
@@ -221,30 +250,28 @@ class IntroductionService:
         already has full access to this profile via their Talent Pipeline,
         this just tells the candidate a specific role might interest them.
         """
-        job_repo = JobRepository(self._db)
-        job = await job_repo.get_by_id(job_id)
-        if not job:
-            raise JobNotFoundError()
-        if job.employer_id != employer_id:
-            raise PermissionDeniedException("You do not own this job")
+        employer = await self._db.get(User, employer_id)
+        job = await self._job_for(employer, job_id)
 
         tp_repo = TalentPoolRepository(self._db)
         profile = await tp_repo.get_by_id_joined_with_other_data(talent_pool_profile_id)
         if not profile:
             raise NotFoundException("Talent pool profile not found")
 
-        if profile.candidate_profile_id is not None or profile.added_by != employer_id:
+        if profile.candidate_profile_id is not None or not owns_pool_cv(employer, profile):
             raise ValidationException(
-                "This action is only available for candidates you sourced yourself."
+                "This action is only available for candidates your company sourced."
             )
 
         # Idempotent — a persisted row is the "notified" state so the button
         # doesn't reset to 'Notify for this role' on reload, and re-clicking
-        # (e.g. stale UI, duplicate tab) never re-sends the email.
+        # (e.g. stale UI, duplicate tab, a colleague) never re-sends the email.
+        await self._lock_profile(talent_pool_profile_id)
         existing = await self._repo.get_role_notification(
             employer_id=employer_id,
             job_id=job_id,
             talent_pool_profile_id=talent_pool_profile_id,
+            organization_id=employer.organization_id,
         )
         if existing:
             return {
@@ -294,11 +321,13 @@ class IntroductionService:
         job_id: uuid.UUID,
         talent_pool_profile_id: uuid.UUID,
     ) -> dict:
-        """Return whether this candidate has already been notified about this role."""
+        """Return whether this candidate has already been notified about this role, by this
+        employer or a colleague."""
         existing = await self._repo.get_role_notification(
             employer_id=employer_id,
             job_id=job_id,
             talent_pool_profile_id=talent_pool_profile_id,
+            organization_id=await self._resolve_organization_id(employer_id),
         )
         return {
             "notified": existing is not None,
@@ -445,6 +474,7 @@ class IntroductionService:
         """Return all introduction requests this employer has ever made, across all jobs."""
         rows, newly_expired = await self._repo.list_for_employer(employer_id)
         await self._refund_newly_expired(newly_expired)
+        employer = await self._db.get(User, employer_id)
 
         items = []
         for row in rows:
@@ -453,7 +483,7 @@ class IntroductionService:
 
             if tp.candidate_profile_id:
                 ownership = "self_registered"
-            elif tp.added_by == employer_id:
+            elif employer is not None and owns_pool_cv(employer, tp):
                 ownership = "own_sourced"
             else:
                 ownership = "admin_sourced"

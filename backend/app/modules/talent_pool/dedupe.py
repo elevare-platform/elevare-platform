@@ -186,13 +186,16 @@ async def find_in_scope(
     owner_id: uuid.UUID,
     owner_is_admin: bool,
     email: str | None = None,
+    owner_org_id: uuid.UUID | None = None,
 ) -> list[TalentPoolProfiles]:
     """Profiles with this CV content, or of the person with this email (from the CV), that the
     uploader can already see, newest first.
 
-    Same visibility as the pool listing: an employer sees what they added and what an admin
-    added; an admin's own pool is the platform pool (what admins added), so an admin upload never
-    attaches to an employer's private profile."""
+    Same visibility as the pool listing: an employer sees their company's uploads (``owned_by``)
+    and what an admin added; an admin's own pool is the platform pool (what admins added), so an
+    admin upload never attaches to an employer's private profile."""
+    from app.modules.talent_pool.repository import owned_by
+
     added_by_admin = (
         select(User.id)
         .where(User.id == TalentPoolProfiles.added_by)
@@ -203,7 +206,7 @@ async def find_in_scope(
     visible = (
         added_by_admin
         if owner_is_admin
-        else or_(TalentPoolProfiles.added_by == owner_id, added_by_admin)
+        else or_(owned_by(owner_id, owner_org_id), added_by_admin)
     )
     result = await db.execute(
         select(TalentPoolProfiles)
@@ -223,10 +226,23 @@ async def find_in_scope(
     return list(result.scalars().all())
 
 
+def _company_owns(
+    profile: TalentPoolProfiles, owner_id: uuid.UUID, owner_org_id: uuid.UUID | None
+) -> bool:
+    """``app.core.ownership.owns_pool_cv`` for an uploader known only by id and company."""
+    if profile.organization_id is not None:
+        return owner_org_id is not None and profile.organization_id == owner_org_id
+    return profile.added_by == owner_id
+
+
 def decide(
-    candidates: list[TalentPoolProfiles], job_id: uuid.UUID | None, owner_id: uuid.UUID
+    candidates: list[TalentPoolProfiles],
+    job_id: uuid.UUID | None,
+    owner_id: uuid.UUID,
+    owner_org_id: uuid.UUID | None = None,
 ) -> Decision:
-    """What to do with an upload for ``job_id``, given the profiles already in the pool."""
+    """What to do with an upload for ``job_id``, given the profiles already in the pool. A
+    no-job profile the uploader's company owns joins the job instead of a second profile."""
     for profile in candidates:
         if profile.sourced_for_job_id == job_id:
             return Decision("duplicate", profile)
@@ -234,6 +250,8 @@ def decide(
         return Decision("duplicate", candidates[0])
     if job_id is not None:
         for profile in candidates:
-            if profile.sourced_for_job_id is None and profile.added_by == owner_id:
+            if profile.sourced_for_job_id is None and _company_owns(
+                profile, owner_id, owner_org_id
+            ):
                 return Decision("attach", profile)
     return Decision("create")

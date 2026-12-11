@@ -19,7 +19,7 @@ from app.core.exceptions import (
     PermissionDeniedException,
     ValidationException,
 )
-from app.core.ownership import can_manage_job
+from app.core.ownership import can_manage_job, pool_cv_company
 from app.core.schema_guard import tolerate_missing
 from app.core.storage import get_storage_service
 from app.modules.ai.interview_scorecard import clean_rating, valid_rating
@@ -1464,6 +1464,7 @@ class InterviewService:
                     "source_note": "Invited to an interview by email",
                     "override_email": address,
                     "added_by": user.id,
+                    "organization_id": pool_cv_company(user),
                     "status": TalentPoolStatus.NEW.value,
                     "sourced_for_job_id": job.id,
                 }

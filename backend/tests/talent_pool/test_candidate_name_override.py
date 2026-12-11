@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.core.ownership import pool_cv_company
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import ParsedCVSubmission
 from app.modules.auth.jwt_handler import create_token_pair
@@ -35,7 +36,12 @@ async def sourced_profile(db_session, owner, *, parsed_name="Regional Sales Mana
     db_session.add(submission)
     await db_session.flush()
     profile = TalentPoolProfiles(
-        parsed_submission_id=submission.id, added_by=owner.id, source="other", status="new", **fields
+        parsed_submission_id=submission.id,
+        added_by=owner.id,
+        organization_id=pool_cv_company(owner),
+        source="other",
+        status="new",
+        **fields,
     )
     db_session.add(profile)
     await db_session.flush()

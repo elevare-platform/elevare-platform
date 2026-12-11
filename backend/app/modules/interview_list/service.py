@@ -11,6 +11,7 @@ from app.core.exceptions import (
     NotFoundException,
     PermissionDeniedException,
 )
+from app.core.ownership import owns_pool_cv
 from app.modules.interview_list.repository import InterviewListRepository
 from app.modules.interview_list.schemas import (
     InterviewListEntryResponse,
@@ -132,6 +133,10 @@ class InterviewListService:
         interview_statuses = await interview_repo.list_statuses_for_job(job_id, profile_ids)
         unfinished = await interview_repo.list_unfinished_failures_for_job(job_id, profile_ids)
         shown_scores = await interview_repo.shown_scores_for_job(job_id, profile_ids) if admin else {}
+        # Whose company a CV belongs to, and a colleague's accepted introduction, count (D2).
+        from app.modules.users.models import User
+
+        viewer = await self._db.get(User, employer_id)
 
         items = []
         for entry in entries:
@@ -146,13 +151,15 @@ class InterviewListService:
             if profile.candidate_profile_id:
                 ownership = "self_registered"
                 has_cv_access = True
-            elif profile.added_by == employer_id:
+            elif viewer is not None and owns_pool_cv(viewer, profile):
                 ownership = "own_sourced"
                 has_cv_access = True
             else:
                 ownership = "admin_sourced"
                 has_cv_access = await intro_repo.has_accepted_introduction(
-                    employer_id=employer_id, talent_pool_profile_id=profile.id
+                    employer_id=employer_id,
+                    talent_pool_profile_id=profile.id,
+                    organization_id=viewer.organization_id if viewer is not None else None,
                 )
 
             items.append(
