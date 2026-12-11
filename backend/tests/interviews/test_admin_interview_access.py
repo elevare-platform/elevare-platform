@@ -44,8 +44,8 @@ async def test_an_admin_sees_every_entry_on_another_accounts_job_whoever_added_i
         str(interview.interview.talent_pool_profile_id),
         str(profile.id),
     }
-    # Unchanged for everyone else: each sees the entries they added.
-    assert as_owner["total"] == 1 and as_teammate["total"] == 1
+    # The list belongs to the company (D2, 2026-12-11): the owner and the teammate see both.
+    assert as_owner["total"] == 2 and as_teammate["total"] == 2
 
 
 @pytest.mark.asyncio
@@ -55,9 +55,9 @@ async def test_a_stranger_still_sees_nothing_of_another_accounts_list(client, db
     db_session.add(stranger)
     await db_session.commit()
 
-    body = (await client.get(list_url(interview), headers=headers(stranger))).json()
+    response = await client.get(list_url(interview), headers=headers(stranger))
 
-    assert body["total"] == 0
+    assert response.status_code == 403
 
 
 @pytest.mark.asyncio
