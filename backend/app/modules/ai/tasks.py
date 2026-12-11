@@ -37,7 +37,7 @@ from app.modules.applications.repository import ApplicationRepository
 from app.modules.candidates.repository import CandidateRepository
 from app.modules.jobs.repository import JobRepository
 from app.modules.talent_pool.models import TalentPoolProfiles
-from app.modules.talent_pool.repository import TalentPoolRepository, still_in_pool
+from app.modules.talent_pool.repository import TalentPoolRepository
 
 logger = logging.getLogger(__name__)
 
@@ -2085,7 +2085,8 @@ async def _notify_candidate_new_matches(db, user_id, candidate_embedding) -> Non
     )
     cp = cp_result.scalar_one_or_none()
     tp_profile_id = None
-    if cp:
+    # Only a candidate who agreed to share their CV counts as a match on an employer's job.
+    if cp and cp.cv_sharing_consent:
         tp_result = await db.execute(
             _select(TalentPoolProfiles).where(
                 TalentPoolProfiles.candidate_profile_id == cp.id
@@ -2152,17 +2153,17 @@ async def _notify_employer_new_matches(
 ) -> None:
     """Create a 'new candidate matches' notification for an employer after a job embedding updates.
 
-    Queries the talent pool for the top-N matching candidates and fires one summary notification.
-    Also writes a match_notifications row per strong match so the frontend can highlight new cards.
+    Takes the nearest candidates among those Talent Matches may show for this job (the same
+    query: never another company's CVs, nor a candidate who did not agree to share theirs),
+    and fires one summary notification. Also writes a match_notifications row per strong match
+    so the frontend can highlight new cards.
     """
     from sqlalchemy import select as _select
-    from sqlalchemy import text as _text
 
-    from app.modules.ai.enums import CVParsingStatus
-    from app.modules.ai.models import ParsedCVSubmission
+    from app.modules.applications.repository import ApplicationRepository
     from app.modules.notifications.models import MatchNotification
     from app.modules.notifications.repository import NotificationRepository
-    from app.modules.talent_pool.models import TalentPoolProfiles
+    from app.modules.users.models import User
 
     if job_embedding is None or len(job_embedding) == 0:
         return
@@ -2172,45 +2173,32 @@ async def _notify_employer_new_matches(
     if not await _employer_has_ai_matching(db, employer_id):
         return
 
-    await db.execute(_text("SET ivfflat.probes = 10"))
-
-    distance = TalentPoolProfiles.profile_embedding.cosine_distance(job_embedding)
-    stmt = (
-        _select(TalentPoolProfiles, distance.label("distance"))
-        .outerjoin(
-            ParsedCVSubmission,
-            TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
-        )
-        .where(TalentPoolProfiles.profile_embedding.is_not(None))
-        .where(still_in_pool())  # the matches list does not show a removed CV
-        .where(
-            (TalentPoolProfiles.candidate_profile_id.is_not(None))
-            | (ParsedCVSubmission.parse_status == CVParsingStatus.COMPLETED.value)
-        )
-        .order_by(distance.asc())
-        .limit(20)
+    employer = await db.get(User, employer_id)
+    measured = await TalentPoolRepository(db).measure_matches_for_job(
+        job_embedding=job_embedding,
+        employer_id=employer_id,
+        exclude_user_ids=await ApplicationRepository(db).get_user_ids_for_job(job_id),
+        organization_id=employer.organization_id if employer is not None else None,
     )
-    result = await db.execute(stmt)
-    rows = result.all()
-
-    strong_matches = [r for r in rows if r[1] < 0.6]
+    nearest = sorted(measured, key=lambda row: row[1])[:20]
+    strong_matches = [(profile_id, dist) for profile_id, dist, _ in nearest if dist < 0.6]
     if not strong_matches:
         return
 
     # Write a match_notifications row per strong match (skip if already exists)
-    for profile, dist in strong_matches:
+    for profile_id, dist in strong_matches:
         score = max(0, min(100, round((1 - dist) * 100)))
         existing = await db.execute(
             _select(MatchNotification).where(
                 MatchNotification.job_id == job_id,
-                MatchNotification.talent_pool_profile_id == profile.id,
+                MatchNotification.talent_pool_profile_id == profile_id,
             )
         )
         if existing.scalar_one_or_none() is None:
             db.add(
                 MatchNotification(
                     job_id=job_id,
-                    talent_pool_profile_id=profile.id,
+                    talent_pool_profile_id=profile_id,
                     score=score,
                     is_new=True,
                 )
