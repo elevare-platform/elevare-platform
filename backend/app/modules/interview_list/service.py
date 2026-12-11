@@ -11,7 +11,7 @@ from app.core.exceptions import (
     NotFoundException,
     PermissionDeniedException,
 )
-from app.core.ownership import owns_pool_cv
+from app.core.ownership import can_manage_job, owns_pool_cv
 from app.modules.interview_list.repository import InterviewListRepository
 from app.modules.interview_list.schemas import (
     InterviewListEntryResponse,
@@ -19,6 +19,8 @@ from app.modules.interview_list.schemas import (
     InterviewListResponse,
 )
 from app.modules.talent_pool.enums import SourceType
+from app.modules.users.enums import UserRole
+from app.modules.users.models import User
 
 
 class InterviewListService:
@@ -28,13 +30,16 @@ class InterviewListService:
         self._db = db
         self._repo = InterviewListRepository(db)
 
-    async def _verify_job_ownership(self, employer_id: uuid.UUID, job_id: uuid.UUID):
+    async def _job_for(self, user: User, job_id: uuid.UUID, *, admin_may: bool = False):
+        """The job, if ``user`` may work on its interview list: its owner or a colleague (D2),
+        and an admin too when ``admin_may`` (reading a list)."""
         from app.modules.jobs.repository import JobRepository
 
         job = await JobRepository(self._db).get_by_id(job_id)
         if not job:
             raise JobNotFoundError()
-        if job.employer_id != employer_id:
+        is_admin = user.role == UserRole.ADMIN.value
+        if not can_manage_job(user, job) and not (admin_may and is_admin):
             raise PermissionDeniedException("You do not own this job")
         return job
 
@@ -57,7 +62,7 @@ class InterviewListService:
 
     async def add(
         self,
-        employer_id: uuid.UUID,
+        user: User,
         job_id: uuid.UUID,
         talent_pool_profile_id: uuid.UUID | None,
         candidate_profile_id: uuid.UUID | None,
@@ -74,56 +79,57 @@ class InterviewListService:
         had a ``candidate_profile_id`` on hand need this to then call the
         send-invite endpoint, which is keyed on talent_pool_profile_id.
         """
-        await self._verify_job_ownership(employer_id, job_id)
+        await self._job_for(user, job_id)
         resolved_id = await self._resolve_talent_pool_profile_id(
             talent_pool_profile_id, candidate_profile_id
         )
-        await self._repo.add(employer_id, resolved_id, job_id, note)
+        await self._repo.add(user.id, resolved_id, job_id, note)
         await self._db.commit()
 
         return resolved_id
 
     async def remove(
         self,
-        employer_id: uuid.UUID,
+        user: User,
         job_id: uuid.UUID,
         talent_pool_profile_id: uuid.UUID | None,
         candidate_profile_id: uuid.UUID | None = None,
     ) -> None:
-        """Remove a candidate from a job's interview list. Commits."""
+        """Remove a candidate from a job's interview list, whoever in the company added them.
+        Commits."""
+        await self._job_for(user, job_id)
         resolved_id = await self._resolve_talent_pool_profile_id(
             talent_pool_profile_id, candidate_profile_id
         )
-        removed = await self._repo.remove(employer_id, resolved_id, job_id)
+        removed = await self._repo.remove(resolved_id, job_id)
         await self._db.commit()
         if not removed:
             raise NotFoundException("This candidate isn't on this job's interview list")
 
-    async def list_ids(
-        self, employer_id: uuid.UUID, job_id: uuid.UUID
-    ) -> InterviewListIdsResponse:
-        ids = await self._repo.list_ids(employer_id, job_id)
-        candidate_profile_ids = await self._repo.list_candidate_profile_ids(
-            employer_id, job_id
-        )
+    async def list_ids(self, user: User, job_id: uuid.UUID) -> InterviewListIdsResponse:
+        await self._job_for(user, job_id, admin_may=True)
+        ids = await self._repo.list_ids(job_id)
+        candidate_profile_ids = await self._repo.list_candidate_profile_ids(job_id)
         return InterviewListIdsResponse(
             talent_pool_profile_ids=ids,
             candidate_profile_ids=candidate_profile_ids,
         )
 
-    async def list_for_job(
-        self, employer_id: uuid.UUID, job_id: uuid.UUID, *, admin: bool = False
-    ) -> InterviewListResponse:
-        """Return the interview list for one job, enriched for display.
+    async def list_for_job(self, user: User, job_id: uuid.UUID) -> InterviewListResponse:
+        """Return the interview list for one job, enriched for display: every candidate anyone
+        in the company added (D2).
 
-        ``admin`` is an Elevare administrator looking at a job of any account: every entry on the
-        job is listed whoever added it, ``employer_id`` is the job's owner (so names and CV access
-        read as they do for the owner), and each scored interview carries the score shown for it
-        (the reviewed one, if an admin reviewed it) so the right candidate can be opened."""
+        An Elevare administrator may look at a job of any account: names and CV access then
+        read as they do for the job's owner, and each scored interview carries the score shown
+        for it (the reviewed one, if an admin reviewed it) so the right candidate can be opened."""
         from app.modules.interviews.repository import InterviewRepository
         from app.modules.talent_pool.service import resolve_match_display_fields
 
-        entries = await self._repo.list_for_job(None if admin else employer_id, job_id)
+        job = await self._job_for(user, job_id, admin_may=True)
+        admin = user.role == UserRole.ADMIN.value
+        viewer = job.employer if admin else user
+        employer_id = viewer.id if viewer is not None else job.employer_id
+        entries = await self._repo.list_for_job(job_id)
 
         from app.modules.introductions.repository import IntroductionRepository
 
@@ -133,10 +139,6 @@ class InterviewListService:
         interview_statuses = await interview_repo.list_statuses_for_job(job_id, profile_ids)
         unfinished = await interview_repo.list_unfinished_failures_for_job(job_id, profile_ids)
         shown_scores = await interview_repo.shown_scores_for_job(job_id, profile_ids) if admin else {}
-        # Whose company a CV belongs to, and a colleague's accepted introduction, count (D2).
-        from app.modules.users.models import User
-
-        viewer = await self._db.get(User, employer_id)
 
         items = []
         for entry in entries:
