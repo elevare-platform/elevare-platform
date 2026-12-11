@@ -87,6 +87,22 @@ class TalentPoolProfiles(BaseModel):
         nullable=True,
         index=True,
     )
+    # The candidate account this CV is (an imported copy of someone who signed up later, matched
+    # on their verified account email; talent_pool/person_links.py). A linked copy is hidden from
+    # Talent Matches, Candidate Search, the shortlist and employers' pool browsing, and is offered
+    # to the candidate to add to their CVs. It stays in any job pipeline it is already in.
+    # Decision of 2026-12-11 in docs/08_DECISIONS.md.
+    linked_candidate_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("candidate_profile.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When the candidate added this CV to their own CVs or said no; NULL while the offer is open.
+    offer_answered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     status: Mapped[str] = mapped_column(
         String(
             20

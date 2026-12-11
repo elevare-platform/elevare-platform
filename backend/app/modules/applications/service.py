@@ -349,12 +349,19 @@ class ApplicationService:
         opened = await seen.opened_application_ids(
             current_user_id, [application.id for application in paginated["items"]]
         )
+        # The applicants who are also a CV in this job's pipeline (one person, two rows).
+        from app.modules.talent_pool.person_links import application_ids_in_pipeline
+
+        in_pipeline = await application_ids_in_pipeline(
+            self._db, job_id, [application.id for application in paginated["items"]]
+        )
 
         # Resolve presigned CV URLs for each application concurrently
         items = []
         for application in paginated["items"]:
             cv_url = await self._resolve_cv_url(application.cv_id)
             response = ApplicationResponse.from_application(application, cv_url=cv_url)
+            response.also_in_pipeline = application.id in in_pipeline
             response.is_new = (
                 baseline is not None
                 and application.created_at > baseline

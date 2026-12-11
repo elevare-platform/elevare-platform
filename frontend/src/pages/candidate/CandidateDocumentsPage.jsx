@@ -5,6 +5,8 @@ import Navbar from '@/components/layout/Navbar'
 import Footer from '@/components/layout/Footer'
 import { CvSection } from '@/components/candidate/CvSection'
 import { CvUpload } from '@/components/candidate/CvUpload'
+import { FoundCvsDialog } from '@/components/candidate/FoundCvsDialog'
+import { useFoundCvs } from '@/hooks/useFoundCvs'
 import { DocumentsSection } from '@/components/candidate/DocumentsSection'
 import { DocumentUpload } from '@/components/candidate/DocumentUpload'
 import { useCandidateProfile } from '@/hooks/useCandidateProfile'
@@ -26,6 +28,9 @@ export default function CandidateDocumentsPage() {
   const { updateUser } = useAuth()
   const cvUploadRef = useRef(null)
   const [actionError, setActionError] = useState(null)
+  // CVs Elevare already held of this candidate, still waiting for their answer.
+  const foundCvs = useFoundCvs()
+  const [foundOpen, setFoundOpen] = useState(false)
 
   const handleCvDownload = useCallback(async (id) => {
     try {
@@ -107,6 +112,30 @@ export default function CandidateDocumentsPage() {
           )}
 
           {actionError && <ToastError message={actionError} onDismiss={() => setActionError(null)} />}
+
+          {!loading && !error && profile && foundCvs.found.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-blue/30 bg-blue-50 px-4 py-3">
+              <p className="text-sm text-text">
+                {foundCvs.found.length > 1
+                  ? `We found ${foundCvs.found.length} CVs sent to Elevare with your email address.`
+                  : 'We found a CV sent to Elevare with your email address.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setFoundOpen(true)}
+                className="text-sm font-medium text-brand-blue underline"
+              >
+                Review
+              </button>
+            </div>
+          )}
+          <FoundCvsDialog
+            found={foundCvs.found}
+            open={foundOpen}
+            onClose={() => setFoundOpen(false)}
+            onAnswer={foundCvs.answer}
+            onAdded={(added) => added.forEach(handleCvUploadSuccess)}
+          />
 
           {!loading && !error && profile && (
             <>

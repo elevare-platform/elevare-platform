@@ -39,6 +39,7 @@ import { useRescore } from '@/hooks/useRescore'
 import { describeRescore } from '@/lib/rescore'
 import RescoreBar from '@/components/employer/RescoreBar'
 import NewBadge from '@/components/employer/NewBadge'
+import SamePersonBadge from '@/components/employer/SamePersonBadge'
 import NotOpenedTab from '@/components/employer/NotOpenedTab'
 import CandidateNameEditor from '@/components/employer/CandidateNameEditor'
 import ScoreVisibilityToggle from '@/components/employer/ScoreVisibilityToggle'
@@ -589,6 +590,9 @@ function ApplicantCard({ application, jobId, job, onJobUpdated, onError, savedCa
           <p className="font-semibold text-text text-sm break-words">
             {candidateName}
             {application.is_new && <span className="ml-2 align-middle"><NewBadge /></span>}
+            {application.also_in_pipeline && (
+              <span className="ml-2 align-middle"><SamePersonBadge>Also in your pipeline</SamePersonBadge></span>
+            )}
           </p>
           <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5 text-xs text-text-muted">
             {application.location && <span>📍 {application.location}</span>}
@@ -998,6 +1002,7 @@ function PipelineTab({
                   <p className="flex items-center gap-2 text-sm font-semibold text-text">
                     <span className="truncate">{p.candidate_name ?? p.candidate_email ?? 'Unnamed Candidate'}</span>
                     {p.is_new && <NewBadge />}
+                    {p.also_applied && <SamePersonBadge>Also applied for this job</SamePersonBadge>}
                   </p>
                   <p className="text-xs text-text-muted truncate">
                     {[p.candidate_current_title, p.candidate_email].filter(Boolean).join(' · ') || 'No details yet'}

@@ -19,6 +19,7 @@ import api from '@/lib/api'
 import CandidateProfilePanel from '@/components/candidates/CandidateProfilePanel'
 import SourcedCvModal from '@/components/employer/SourcedCvModal'
 import NewBadge from '@/components/employer/NewBadge'
+import SamePersonBadge from '@/components/employer/SamePersonBadge'
 import ShortlistFromPool from '@/components/employer/ShortlistFromPool'
 import CandidateActionModal from '@/components/employer/CandidateActionModal'
 import { AgeLabel, MinScoreNote, TalentPoolFilterControls } from '@/components/employer/TalentPoolFilters'
@@ -528,6 +529,7 @@ function CandidateCard({ profile, rank, isAdmin, onPromote, onStatusChange, onSe
               {profile.candidate_name ?? profile.candidate_email ?? `Unidentified · ${profile.id.slice(0, 8)}`}
             </p>
             {profile.is_new && <NewBadge />}
+            {profile.also_applied && <SamePersonBadge>Also applied for this job</SamePersonBadge>}
             <span className="text-xs text-text-muted capitalize flex items-center gap-1">
               {SOURCE_ICONS[profile.source] ?? '📎'} {SOURCE_LABELS[profile.source] ?? profile.source}
             </span>
