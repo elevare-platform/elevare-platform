@@ -19,6 +19,7 @@ from app.core.file_validation import (
     validate_document_upload,
     validate_pdf_upload,
 )
+from app.core.ownership import owns_pool_cv
 from app.core.storage import StorageService
 from app.modules.candidates.enums import AvailabilityBucket, VisibilityStatus
 from app.modules.candidates.models import CandidateCvs
@@ -150,8 +151,10 @@ class CandidateService:
 
                 from app.modules.introductions.enums import IntroductionStatus
                 from app.modules.introductions.models import IntroductionRequest
+                from app.modules.introductions.repository import made_by_company
                 from app.modules.talent_pool.models import TalentPoolProfiles
 
+                # Accepted by the candidate for this employer or a colleague (D2).
                 accepted_stmt = (
                     select(IntroductionRequest.id)
                     .join(
@@ -160,7 +163,11 @@ class CandidateService:
                         == IntroductionRequest.talent_pool_profile_id,
                     )
                     .where(
-                        IntroductionRequest.employer_id == requesting_user.id,
+                        made_by_company(
+                            IntroductionRequest.employer_id,
+                            requesting_user.id,
+                            requesting_user.organization_id,
+                        ),
                         TalentPoolProfiles.candidate_profile_id == profile_id,
                         IntroductionRequest.status == IntroductionStatus.ACCEPTED.value,
                     )
@@ -290,6 +297,7 @@ class CandidateService:
             employer_id=current_user.id,
             query_embedding=query_embedding,
             limit=fetch_limit,
+            organization_id=current_user.organization_id,
         )
 
         results = []
@@ -321,7 +329,7 @@ class CandidateService:
 
             if profile.candidate_profile_id:
                 ownership = "self_registered"
-            elif profile.added_by == current_user.id:
+            elif owns_pool_cv(current_user, profile):
                 ownership = "own_sourced"
             else:
                 ownership = "admin_sourced"
@@ -340,7 +348,9 @@ class CandidateService:
                 has_cv_access = await IntroductionRepository(
                     self._db
                 ).has_accepted_introduction(
-                    employer_id=current_user.id, talent_pool_profile_id=profile.id
+                    employer_id=current_user.id,
+                    talent_pool_profile_id=profile.id,
+                    organization_id=current_user.organization_id,
                 )
             else:
                 has_cv_access = True

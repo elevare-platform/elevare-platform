@@ -145,11 +145,23 @@ async def make_talent_pool_profile(
     Sourced-only (no candidate_profile_id, no override_email) by default —
     pass `override_email=...` or `candidate_profile_id=...` for the cases
     where an email needs to be resolvable.
+
+    Stamped with the uploader's company the way every real upload path is
+    (``app.core.ownership.pool_cv_company``), unless ``organization_id`` is passed.
     """
+    from app.core.ownership import pool_cv_company
+    from app.modules.users.models import User
+
+    uploader = await db_session.get(User, added_by_id)
     defaults = {
         "added_by": added_by_id,
         "candidate_profile_id": candidate_profile_id,
         "source": "OTHER",
+        "organization_id": (
+            pool_cv_company(uploader)
+            if uploader is not None and candidate_profile_id is None
+            else None
+        ),
     }
     defaults.update(overrides)
     profile = TalentPoolProfiles(**defaults)

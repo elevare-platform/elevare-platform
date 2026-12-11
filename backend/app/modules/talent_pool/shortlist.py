@@ -41,6 +41,7 @@ from app.modules.talent_pool.models import (
     JobShortlistRun,
     TalentPoolProfiles,
 )
+from app.modules.talent_pool.repository import owned_by
 from app.modules.users.enums import UserRole
 from app.modules.users.models import User
 
@@ -220,10 +221,7 @@ async def rank(db: AsyncSession, job, scope: str, limit: int) -> list[tuple[Tale
 
     uploader = aliased(User)
     employer = job.employer
-    if employer is not None and employer.organization_id is not None:
-        own = uploader.organization_id == employer.organization_id
-    else:
-        own = TalentPoolProfiles.added_by == job.employer_id
+    own = owned_by(job.employer_id, employer.organization_id if employer is not None else None)
     in_scope = or_(own, uploader.role == UserRole.ADMIN.value) if scope == SCOPE_ALL else own
 
     # No ORDER BY distance LIMIT, so the planner cannot use the approximate index: every row
@@ -412,6 +410,7 @@ async def _add_to_pipeline(
         override_name=profile.override_name,
         sourced_for_job_id=job.id,
         added_by=profile.added_by,
+        organization_id=profile.organization_id,
         status=TalentPoolStatus.NEW.value,
         profile_embedding=profile.profile_embedding,
         embedding_source_hash=profile.embedding_source_hash,

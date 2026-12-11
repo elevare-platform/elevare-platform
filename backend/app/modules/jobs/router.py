@@ -267,8 +267,7 @@ async def get_talent_matches(
     return await TalentPoolService(db, cv_service).get_job_matches(
         job_id=job_id,
         limit=limit,
-        employer_id=current_user.id,
-        is_admin=current_user.role == "ADMIN",
+        current_user=current_user,
     )
 
 

@@ -10,7 +10,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import uuid
+
     from app.modules.jobs.models import Job
+    from app.modules.talent_pool.models import TalentPoolProfiles
     from app.modules.users.models import User
 
 
@@ -32,3 +35,28 @@ def can_manage_job(user: User, job: Job) -> bool:
         and employer is not None
         and employer.organization_id == user.organization_id
     )
+
+
+def pool_cv_company(user: User) -> uuid.UUID | None:
+    """The company to stamp on a talent pool CV ``user`` uploads: an employer's company, and
+    None for anyone else (an admin's CV is Elevare's, even if a role change left the admin with
+    a company)."""
+    from app.modules.users.enums import UserRole
+
+    if user.role != UserRole.EMPLOYER.value:
+        return None
+    return user.organization_id
+
+
+def owns_pool_cv(user: User, profile: TalentPoolProfiles) -> bool:
+    """Whether a talent pool CV is ``user``'s company's own upload (decision of 2026-12-10, D2
+    extended to talent pool CVs).
+
+    A CV stamped with a company belongs to that company only: every member has it, and the
+    member who uploaded it loses it when removed from the company. An unstamped CV (Elevare's,
+    or older rows) belongs to whoever uploaded it. The SQL twin is
+    ``talent_pool.repository.owned_by``; keep the two the same.
+    """
+    if profile.organization_id is not None:
+        return user.organization_id is not None and profile.organization_id == user.organization_id
+    return profile.added_by == user.id

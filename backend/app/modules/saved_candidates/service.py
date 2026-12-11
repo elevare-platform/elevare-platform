@@ -82,9 +82,12 @@ class SavedCandidateService:
         self, employer_id: uuid.UUID
     ) -> SavedCandidateListResponse:
         """Return the employer's full saved-candidates list, enriched for display."""
+        from app.core.ownership import owns_pool_cv
         from app.modules.talent_pool.service import resolve_match_display_fields
+        from app.modules.users.models import User
 
         entries = await self._repo.list_for_employer(employer_id)
+        employer = await self._db.get(User, employer_id)
 
         items = []
         for entry in entries:
@@ -93,7 +96,7 @@ class SavedCandidateService:
 
             if profile.candidate_profile_id:
                 ownership = "self_registered"
-            elif profile.added_by == employer_id:
+            elif employer is not None and owns_pool_cv(employer, profile):
                 ownership = "own_sourced"
             else:
                 ownership = "admin_sourced"

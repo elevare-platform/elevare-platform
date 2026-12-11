@@ -312,7 +312,7 @@ async def get_job_matches(
 
     result = await service.get_job_matches(
         job_id=job_id,
-        employer_id=current_user.id,
+        current_user=current_user,
         limit=limit,
     )
     return result.model_dump()
