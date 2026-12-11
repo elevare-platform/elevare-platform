@@ -9,6 +9,7 @@ import random
 
 import pytest
 
+from app.modules.talent_pool.repository import TalentPoolRepository
 from app.modules.talent_pool.service import get_top_matches_for_job
 from tests.conftest import make_admin
 from tests.interviews.conftest import (
@@ -63,6 +64,32 @@ async def test_a_far_match_is_still_listed_last_with_no_floor(db_session, axis):
 
     ours = [p.id for p, _, _ in found if p.id in {near.id, far.id}]
     assert ours == [near.id, far.id]
+
+
+async def test_a_cv_removed_from_the_pool_is_not_matched_or_found_by_search(db_session, axis):
+    owner, _ = await company(db_session)
+    job = await job_of(db_session, owner, axis)
+    kept = await cv(db_session, owner, axis, 80)
+    removed = await cv(db_session, owner, axis, 90)
+    removed.status = "archived"
+    # Cannot be removed by anyone, so an old "archived" must not hide them for good.
+    _, candidate = await registered(db_session, axis, 70)
+    candidate.status = "archived"
+    await db_session.flush()
+    ours = {kept.id, removed.id, candidate.id}
+
+    async def offered():
+        matched = {p.id for p, _, _ in await matches(db_session, job, owner, limit=1000)} & ours
+        searched = await TalentPoolRepository(db_session).find_candidates_for_search(
+            owner.id, limit=1000, organization_id=owner.organization_id
+        )
+        return matched, {p.id for p, _ in searched} & ours
+
+    assert await offered() == ({kept.id, candidate.id}, {kept.id, candidate.id})
+
+    removed.status = "new"  # returned to the pool
+    await db_session.flush()
+    assert await offered() == (ours, ours)
 
 
 async def test_skills_order_the_matches_and_show_which_ones_matched(db_session, axis):

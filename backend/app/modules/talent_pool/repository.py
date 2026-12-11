@@ -46,6 +46,16 @@ def _status_for_job_is(status: str, job_id: uuid.UUID):
     )
 
 
+def still_in_pool():
+    """SQL: the CV has not been taken out with "Remove from pool", so it may be offered (Talent
+    Matches, candidate search). A registered candidate's own row always counts: it cannot be
+    removed, so an old "archived" on it must not hide them with no way back."""
+    return sa.or_(
+        TalentPoolProfiles.candidate_profile_id.is_not(None),
+        TalentPoolProfiles.status != TalentPoolStatus.ARCHIVED.value,
+    )
+
+
 def owned_by(viewer_id: uuid.UUID, viewer_org_id: uuid.UUID | None):
     """SQL: the CV is the viewer's company's own upload. The Python twin is
     ``app.core.ownership.owns_pool_cv``; keep the two the same."""
@@ -360,6 +370,7 @@ class TalentPoolRepository:
                 TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
             )
             .where(TalentPoolProfiles.profile_embedding.is_not(None))
+            .where(still_in_pool())
             # Visibility + ownership in one expression:
             # - Self-registered (candidate_profile_id IS NOT NULL): require cv_sharing_consent
             # - Sourced (candidate_profile_id IS NULL): only show if added by this employer OR an admin,
@@ -477,6 +488,7 @@ class TalentPoolRepository:
                 ParsedCVSubmission,
                 TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
             )
+            .where(still_in_pool())
             # Same visibility + ownership rule as measure_matches_for_job:
             # - Self-registered: require cv_sharing_consent
             # - Sourced: only added-by-this-employer or an admin, and parsed cleanly

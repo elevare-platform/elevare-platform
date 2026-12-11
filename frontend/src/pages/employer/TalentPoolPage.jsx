@@ -952,7 +952,7 @@ export default function TalentPoolPage() {
 
   const handleInPoolChange = async (profileId, returnToPool) => {
     if (!returnToPool && !window.confirm(
-      'Remove this candidate from the pool? They will no longer be picked for new shortlists. You can return them later.'
+      'Remove this candidate from the pool? They will no longer show in matches or search, or be picked for new shortlists. You can return them later.'
     )) return
     try {
       const action = returnToPool ? 'return-to-pool' : 'remove-from-pool'
