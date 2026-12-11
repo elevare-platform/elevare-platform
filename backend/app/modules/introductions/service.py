@@ -18,7 +18,7 @@ from app.core.exceptions import (
     PermissionDeniedException,
     ValidationException,
 )
-from app.core.ownership import can_manage_job, owns_pool_cv
+from app.core.ownership import can_manage_job, owns_pool_cv, pool_cv_company
 from app.modules.credits.service import CreditsService
 from app.modules.introductions.enums import IntroductionStatus
 from app.modules.introductions.repository import IntroductionRepository
@@ -204,6 +204,7 @@ class IntroductionService:
             talent_pool_profile_id=talent_pool_profile_id,
             token=token,
             expires_at=expires_at,
+            organization_id=pool_cv_company(employer),
             intro_id=intro_id,
         )
 
@@ -288,6 +289,7 @@ class IntroductionService:
             employer_id=employer_id,
             job_id=job_id,
             talent_pool_profile_id=talent_pool_profile_id,
+            organization_id=pool_cv_company(employer),
         )
 
         from app.modules.introductions.tasks import send_role_notification_email

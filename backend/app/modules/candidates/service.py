@@ -164,7 +164,7 @@ class CandidateService:
                     )
                     .where(
                         made_by_company(
-                            IntroductionRequest.employer_id,
+                            IntroductionRequest,
                             requesting_user.id,
                             requesting_user.organization_id,
                         ),
