@@ -145,19 +145,19 @@ async def _save_unscored(db, repo, row, reason: str, *, job_id=None) -> None:
 
     Saves no score and no hash, so nothing treats the row as already scored; a real
     score already on the row is left alone. For a pool CV, ``job_id`` is the job it was being
-    scored for (its own job when left out: a CV that cannot be read fails for every job), and
-    the CV's entry for its own job gets the same (plan 5B, ``talent_pool.job_entries``).
+    scored for (its own job when left out: a CV that cannot be read fails for every job); see
+    ``_save_pool_unscored``.
     """
-    fields = failure_fields(row, reason)
-    if fields:
-        await repo.update(row.id, fields)
     if isinstance(row, TalentPoolProfiles):
-        from app.modules.talent_pool import job_entries
-
-        await job_entries.mirror(
-            db, row, result_for_job_id=job_id or row.sourced_for_job_id
+        recorded = await _save_pool_unscored(
+            db, repo, row, reason, job_id or row.sourced_for_job_id
         )
-    if fields:
+    else:
+        fields = failure_fields(row, reason)
+        if fields:
+            await repo.update(row.id, fields)
+        recorded = bool(fields)
+    if recorded:
         # Only when something was recorded: a row that keeps its real score is not news.
         # And not for a spent allowance: that is expected, not something to be warned about.
         if reason != PLAN_LIMIT:
@@ -168,6 +168,27 @@ async def _save_unscored(db, repo, row, reason: str, *, job_id=None) -> None:
                 row_id=row.id,
             )
     await db.commit()
+
+
+async def _save_pool_unscored(db, repo, row, reason: str, job_id) -> bool:
+    """Plan 5B: a pool CV's failure for a job goes to its entry for that job, and to the CV's
+    own score columns only when that job is the one the CV is on (or there is no job). Whether
+    anything was recorded."""
+    from app.modules.talent_pool import job_entries
+
+    recorded = False
+    if job_id is None or job_id == row.sourced_for_job_id:
+        fields = failure_fields(row, reason)
+        if fields:
+            await repo.update(row.id, fields)
+            recorded = True
+    if job_id is not None:
+        entry = await job_entries.get_or_make(db, row, job_id)
+        fields = failure_fields(entry, reason)
+        if fields:
+            await job_entries.record_score(db, row, job_id, fields)
+            recorded = True
+    return recorded
 
 
 async def _scoring_room(db, job) -> int | None:
@@ -1169,11 +1190,15 @@ async def _score_talent_pool_profile_async(
             )
             cv_hash = hash_cv_scoring_inputs(submission.parsed_data)
 
-            # --- Skip LLM if nothing changed
+            # --- Skip LLM if nothing changed: the CV's score for THIS job (plan 5B entry)
+            from app.modules.talent_pool import job_entries
+
+            entry = await job_entries.get(db, talent_pool.id, job.id)
             if (
-                talent_pool.ai_score_job_hash == job_hash
-                and talent_pool.ai_score_cv_hash == cv_hash
-                and talent_pool.ai_score is not None
+                entry is not None
+                and entry.ai_score_job_hash == job_hash
+                and entry.ai_score_cv_hash == cv_hash
+                and entry.ai_score is not None
             ):
                 logger.info(
                     f"score_talent_profile_pool: Cache hit for talent_profile_pool {profile_id}. Skipping LLM."
@@ -1195,23 +1220,22 @@ async def _score_talent_pool_profile_async(
                     f"Scoring failed for talent pool profile {profile_id}"
                 )
 
-            await talent_pool_repo.update(
-                profile_id,
-                {
-                    "ai_score": reasoning.score,
-                    "ai_strengths": reasoning.strengths,
-                    "ai_weaknesses": reasoning.weaknesses,
-                    "ai_fit_summary": reasoning.fit_summary,
-                    "ai_score_job_hash": job_hash,
-                    "ai_score_cv_hash": cv_hash,
-                    "ai_score_failure": None,
-                    "ai_score_computed_at": datetime.now(UTC),
-                },
-            )
-            # Plan 5B: the CV's entry for this job, when this is the job it is on.
-            from app.modules.talent_pool import job_entries
-
-            await job_entries.mirror(db, talent_pool, result_for_job_id=job.id)
+            score_fields = {
+                "ai_score": reasoning.score,
+                "ai_strengths": reasoning.strengths,
+                "ai_weaknesses": reasoning.weaknesses,
+                "ai_fit_summary": reasoning.fit_summary,
+                "ai_score_job_hash": job_hash,
+                "ai_score_cv_hash": cv_hash,
+                "ai_score_failure": None,
+                "ai_score_computed_at": datetime.now(UTC),
+            }
+            # Plan 5B: the score is this job's, on the CV's entry for it. The CV's own columns
+            # hold only the score for the job it is on (kept until step 3), so a score for
+            # another job no longer overwrites it.
+            if job.id == talent_pool.sourced_for_job_id:
+                await talent_pool_repo.update(profile_id, score_fields)
+            await job_entries.record_score(db, talent_pool, job.id, score_fields)
 
             await db.commit()
             logger.info(

@@ -248,6 +248,12 @@ async def test_a_pipeline_profile_is_rescored_against_the_job(db_session, queued
     queued.pool.assert_called_once_with(str(profile.id), str(job.id))
     assert is_reset(profile)
 
+    # Pressed again before the worker got to it: not queued (or paid for) a second time.
+    again = await RescoreService(db_session).rescore(employer, job.id, RescoreRequest())
+
+    assert again.scoring == 0
+    queued.pool.assert_called_once()
+
 
 @pytest.mark.asyncio
 async def test_an_old_fake_zero_is_cleared_so_it_is_not_skipped_as_already_scored(

@@ -137,8 +137,27 @@ async def make_candidate_profile(db_session, user, **overrides) -> CandidateProf
     return profile
 
 
+async def give_job_entries(db_session, *profiles, job_id=None) -> None:
+    """Give pool rows built by hand their plan 5B entry, with their score columns, for
+    ``job_id`` (default: the job each is on), as the upload paths and the copy script do.
+    For a job a CV is not on, the entry is outside that job's pipeline (a Talent Matches
+    score)."""
+    from app.modules.talent_pool import job_entries
+    from app.modules.talent_pool.job_entries import SCORE_FIELDS
+
+    await db_session.flush()
+    for profile in profiles:
+        target = job_id or profile.sourced_for_job_id
+        if target is None:
+            continue
+        entry = await job_entries.get_or_make(db_session, profile, target)
+        for field in SCORE_FIELDS:
+            setattr(entry, field, getattr(profile, field))
+    await db_session.flush()
+
+
 async def make_talent_pool_profile(
-    db_session, added_by_id, candidate_profile_id=None, **overrides
+    db_session, added_by_id, candidate_profile_id=None, with_entry=True, **overrides
 ) -> TalentPoolProfiles:
     """Create and flush a TalentPoolProfiles row.
 
@@ -148,6 +167,7 @@ async def make_talent_pool_profile(
 
     Stamped with the uploader's company the way every real upload path is
     (``app.core.ownership.pool_cv_company``), unless ``organization_id`` is passed.
+    ``with_entry=False`` leaves out its plan 5B entry (rows from before the copy script).
     """
     from app.core.ownership import pool_cv_company
     from app.modules.users.models import User
@@ -167,6 +187,14 @@ async def make_talent_pool_profile(
     profile = TalentPoolProfiles(**defaults)
     db_session.add(profile)
     await db_session.flush()
+    if with_entry and profile.sourced_for_job_id is not None:
+        # A CV on a job has its entry for that job (plan 5B), as every upload path and the
+        # copy script leave it: its score is copied when it is that job's (or has no hash).
+        from app.modules.talent_pool import job_entries
+
+        await job_entries.mirror(
+            db_session, profile, result_for_job_id=profile.sourced_for_job_id
+        )
     return profile
 
 

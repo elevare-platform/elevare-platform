@@ -198,7 +198,9 @@ async def _make_external_profile(
         ai_score=ai_score,
     )
     db_session.add(profile)
-    await db_session.flush()
+    from tests.interviews.conftest import give_job_entries
+
+    await give_job_entries(db_session, profile)  # the job's score (plan 5B)
 
     return profile, submission
 
@@ -324,7 +326,9 @@ async def test_public_applicants_include_added_and_scored_dates(db_session):
     profile, _ = await _make_external_profile(db_session, job, employer.id)
     profile.created_at = added
     profile.ai_score_computed_at = scored
-    await db_session.flush()
+    from tests.interviews.conftest import give_job_entries
+
+    await give_job_entries(db_session, profile)  # the job's score carries the date (plan 5B)
 
     token_str = await _create_token(db_session, job, employer)
 

@@ -28,6 +28,7 @@ from tests.conftest import (
     make_organization_for,
     make_subscription_for,
 )
+from tests.interviews.conftest import give_job_entries
 
 T0 = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
 
@@ -259,7 +260,7 @@ async def external_cv(db_session, employer, job, scored_at, score=70):
         ai_score_computed_at=scored_at, created_at=scored_at,
     )
     db_session.add(profile)
-    await db_session.flush()
+    await give_job_entries(db_session, profile)  # the job's score (plan 5B)
     return profile
 
 

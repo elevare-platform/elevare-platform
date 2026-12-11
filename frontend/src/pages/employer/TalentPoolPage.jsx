@@ -39,6 +39,39 @@ const STATUS_CONFIG = {
   archived:         { label: 'Archived',        icon: Archive,       color: 'bg-gray-100 text-gray-500 border-gray-200' },
 }
 
+// Without a job the list is the whole pool: a CV's status there is only "removed from the pool"
+// or the promotion steps (its new / shortlisted / archived status is per job).
+const POOL_STATUS_FILTERS = [
+  { value: 'archived', label: 'Removed from pool' },
+  { value: 'promoted_pending', label: 'Invite Sent' },
+  { value: 'promoted', label: 'Promoted' },
+]
+
+function RemovedBadge() {
+  return (
+    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium border bg-gray-100 text-gray-500 border-gray-200">
+      <Archive size={10} />
+      Removed from pool
+    </span>
+  )
+}
+
+// "Remove from pool" / "Return to pool": only for the company that added the CV, or an admin.
+function PoolMembershipButton({ profile, isAdmin, onInPoolChange }) {
+  const removed = profile.removed_from_pool ?? profile.status === 'archived'
+  const mayChange = (isAdmin || profile.ownership === 'own_sourced') &&
+    !['promoted', 'promoted_pending'].includes(profile.status)
+  if (!mayChange || !onInPoolChange) return null
+  return (
+    <button
+      onClick={() => onInPoolChange(profile.id, removed)}
+      className="text-xs font-medium text-text-muted hover:text-brand-blue flex items-center gap-1"
+    >
+      <Archive size={11} /> {removed ? 'Return to pool' : 'Remove from pool'}
+    </button>
+  )
+}
+
 const SOURCE_ICONS = {
   email: '📧', gmail_import: '📨', zoho_import: '📩', referral: '🤝', linkedin: '💼', other: '📎',
 }
@@ -513,8 +546,9 @@ function CandidateCard({ profile, rank, isAdmin, onPromote, onStatusChange, onSe
         {/* Score */}
         <ScoreBadge score={profile.ai_score} failure={profile.ai_score_failure} />
 
-        {/* Status */}
+        {/* Status, for this job */}
         <StatusBadge status={profile.status} />
+        {profile.removed_from_pool && <RemovedBadge />}
 
         {/* Actions */}
         <div className="flex flex-wrap items-center gap-2 ml-auto sm:ml-0">
@@ -612,7 +646,7 @@ function CandidateCard({ profile, rank, isAdmin, onPromote, onStatusChange, onSe
 
 // ─── Pipeline Row (no-job pipeline view) ─────────────────────────────────────
 
-function PipelineRow({ profile, isAdmin, onPromote, onStatusChange, onSeen }) {
+function PipelineRow({ profile, isAdmin, onPromote, onInPoolChange, onSeen }) {
   const [expanded, setExpanded] = useState(false)
   const hasDetails = profile.summary || profile.skills?.length > 0
   const toggleDetails = () => {
@@ -667,24 +701,17 @@ function PipelineRow({ profile, isAdmin, onPromote, onStatusChange, onSeen }) {
           )
         )}
 
-        <StatusBadge status={profile.status} />
+        {/* In the pool a CV's status is "removed" or a promotion step; new / shortlisted /
+            archived belong to a job and are shown in that job's view. */}
+        {['promoted', 'promoted_pending'].includes(profile.status) && <StatusBadge status={profile.status} />}
+        {(profile.removed_from_pool ?? profile.status === 'archived') && <RemovedBadge />}
 
         {/* Hidden until hover on a desktop. A phone has no hover, so there the buttons are
             always shown (and a keyboard user reaches them through focus-within). */}
         <div className="flex flex-wrap items-center gap-2 ml-auto sm:ml-0 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
-          {!['promoted', 'promoted_pending'].includes(profile.status) && (
-            <div className="relative">
-              <select value="" onChange={e => { if (e.target.value) onStatusChange(profile.id, e.target.value) }}
-                className="appearance-none text-xs rounded-lg border border-border bg-white pl-2.5 pr-7 py-1.5 focus:outline-none focus:ring-1 focus:ring-brand-blue cursor-pointer">
-                <option value="" disabled>Move to…</option>
-                {STATUSES.filter(s => s !== profile.status && !['promoted', 'promoted_pending'].includes(s)).map(s => (
-                  <option key={s} value={s}>{STATUS_CONFIG[s]?.label ?? s}</option>
-                ))}
-              </select>
-              <ChevronDown size={10} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-text-muted" />
-            </div>
-          )}
-          {isAdmin && profile.status === 'shortlisted' && (
+          <PoolMembershipButton profile={profile} isAdmin={isAdmin} onInPoolChange={onInPoolChange} />
+          {/* Shortlisting is per job, so in the pool an admin can promote any CV still in it. */}
+          {isAdmin && !['promoted', 'promoted_pending', 'archived'].includes(profile.status) && (
             <button onClick={() => onPromote(profile.id)}
               className="text-xs font-medium text-brand-blue hover:underline flex items-center gap-1">
               <UserPlus size={11} /> Promote
@@ -915,11 +942,36 @@ export default function TalentPoolPage() {
     return () => { cancelled = true }
   }, [searchParams])
 
+  // A status is for one job: the job being viewed.
   const handleStatusChange = async (profileId, newStatus) => {
     try {
-      await api.patch(`/api/v1/talent-pool/${profileId}/status`, { status: newStatus })
+      await api.patch(`/api/v1/talent-pool/${profileId}/status`, { status: newStatus, job_id: activeJob })
       setProfiles(prev => prev.map(p => p.id === profileId ? { ...p, status: newStatus } : p))
-    } catch { show('Failed to update status', 'error') }
+    } catch (err) { show(err.response?.data?.message ?? 'Failed to update status', 'error') }
+  }
+
+  const handleInPoolChange = async (profileId, returnToPool) => {
+    if (!returnToPool && !window.confirm(
+      'Remove this candidate from the pool? They will no longer be picked for new shortlists. You can return them later.'
+    )) return
+    try {
+      const action = returnToPool ? 'return-to-pool' : 'remove-from-pool'
+      const { data } = await api.post(`/api/v1/talent-pool/${profileId}/${action}`)
+      setProfiles(prev => prev.map(p => p.id === profileId
+        ? { ...p, status: data.status, removed_from_pool: data.removed_from_pool }
+        : p))
+    } catch (err) {
+      show(err.response?.data?.message ?? 'Failed to update the candidate', 'error')
+    }
+  }
+
+  // The status filters differ: per job in a job's view, "removed" and promotion in the pool, so
+  // a job's filter that the pool does not have is dropped when leaving the job.
+  const chooseJob = (jobId) => {
+    if (!jobId && statusFilter && !POOL_STATUS_FILTERS.some(f => f.value === statusFilter)) {
+      setStatusFilter('')
+    }
+    setActiveJob(jobId)
   }
 
   const handleScoreAgainstJob = async () => {
@@ -994,7 +1046,7 @@ export default function TalentPoolPage() {
                 <span className="text-sm font-medium text-text">View against job:</span>
               </div>
               <div className="relative flex-1 max-w-sm">
-                <select value={activeJob} onChange={e => setActiveJob(e.target.value)}
+                <select value={activeJob} onChange={e => chooseJob(e.target.value)}
                   className="w-full text-sm rounded-lg border border-border px-3 py-2 pr-8 appearance-none focus:outline-none focus:ring-2 focus:ring-brand-blue bg-white">
                   <option value="">Pipeline view (no job selected)</option>
                   <JobOptions jobs={jobs} selectedId={activeJob} />
@@ -1035,7 +1087,9 @@ export default function TalentPoolPage() {
               <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}
                 className="text-sm rounded-lg border border-border px-3 py-2 focus:outline-none focus:ring-2 focus:ring-brand-blue">
                 <option value="">All statuses</option>
-                {STATUSES.map(s => <option key={s} value={s}>{STATUS_CONFIG[s]?.label ?? s}</option>)}
+                {mode === 'job'
+                  ? STATUSES.map(s => <option key={s} value={s}>{STATUS_CONFIG[s]?.label ?? s}</option>)
+                  : POOL_STATUS_FILTERS.map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
               </select>
               <select value={sourceFilter} onChange={e => setSourceFilter(e.target.value)}
                 className="text-sm rounded-lg border border-border px-3 py-2 focus:outline-none focus:ring-2 focus:ring-brand-blue">
@@ -1126,7 +1180,7 @@ export default function TalentPoolPage() {
                   profile={p}
                   isAdmin={isAdmin}
                   onPromote={setPromoteId}
-                  onStatusChange={handleStatusChange}
+                  onInPoolChange={handleInPoolChange}
                   onSeen={handleSeen}
                 />
               ))}

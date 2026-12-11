@@ -11,9 +11,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.pagination import paginate_cursor
 from app.modules.candidates.models import CandidateProfile
-from app.modules.talent_pool.enums import SourceType
-from app.modules.talent_pool.models import TalentPoolProfiles
+from app.modules.talent_pool.enums import SourceType, TalentPoolStatus
+from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 from app.modules.users.enums import UserRole
+
+_PROMOTED = (TalentPoolStatus.PROMOTED_PENDING.value, TalentPoolStatus.PROMOTED.value)
+
+
+def _entry_value(column, job_id: uuid.UUID):
+    """SQL: the value of ``column`` on the CV's entry for the job (NULL when it has none), as
+    a subquery on the CV row, so a list stays a query on one table (pagination needs it)."""
+    return (
+        select(column)
+        .where(
+            TalentPoolJobEntry.talent_pool_profile_id == TalentPoolProfiles.id,
+            TalentPoolJobEntry.job_id == job_id,
+        )
+        .correlate(TalentPoolProfiles)
+        .scalar_subquery()
+    )
+
+
+def _status_for_job_is(status: str, job_id: uuid.UUID):
+    """SQL twin of ``job_entries.status_for_job``: promoted (on the CV) wins, otherwise the
+    entry's status, "new" without an entry."""
+    if status in _PROMOTED:
+        return TalentPoolProfiles.status == status
+    return sa.and_(
+        TalentPoolProfiles.status.not_in(_PROMOTED),
+        func.coalesce(
+            _entry_value(TalentPoolJobEntry.status, job_id), TalentPoolStatus.NEW.value
+        )
+        == status,
+    )
 
 
 def owned_by(viewer_id: uuid.UUID, viewer_org_id: uuid.UUID | None):
@@ -206,28 +236,44 @@ class TalentPoolRepository:
         When ``job_id`` is provided, results are ordered by ai_score descending.
         ``unseen_since`` (the viewer's baseline) keeps only the CVs added after it that the
         viewer has not opened.
+
+        With ``job_id`` (a job's pipeline, plan 5B), ``status``, ``min_score`` and the score
+        order are the CV's for THAT job (its ``talent_pool_job_entries`` row); without one
+        (the pool), ``status`` is the CV-wide one and the score columns are the CV's.
         """
 
         stmt = self._visible_to(select(TalentPoolProfiles), viewer_id, is_admin, viewer_org_id)
         if unseen_since is not None and viewer_id:
             stmt = self._only_unseen(stmt, viewer_id, unseen_since)
 
-        if status:
-            stmt = stmt.where(TalentPoolProfiles.status == status)
         if source:
             stmt = stmt.where(TalentPoolProfiles.source == source)
-        if job_id:
-            stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
         if added_within_days:
             cutoff = datetime.now(UTC) - timedelta(days=added_within_days)
             stmt = stmt.where(TalentPoolProfiles.created_at >= cutoff)
+        use_score = (sort or ("score" if job_id else "newest")) == "score"
+
+        if job_id:
+            stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
+            entry_score = _entry_value(TalentPoolJobEntry.ai_score, job_id)
+            if status:
+                stmt = stmt.where(_status_for_job_is(status, job_id))
+            if min_score is not None:
+                stmt = stmt.where(entry_score >= min_score)
+            return await paginate_cursor(
+                stmt,
+                self._db,
+                cursor,
+                limit,
+                sort_expression=entry_score if use_score else None,
+            )
+
+        if status:
+            stmt = stmt.where(TalentPoolProfiles.status == status)
         if min_score is not None:
             stmt = stmt.where(TalentPoolProfiles.ai_score >= min_score)
-
-        use_score = (sort or ("score" if job_id else "newest")) == "score"
-        sort_column = "ai_score" if use_score else None
         return await paginate_cursor(
-            stmt, self._db, cursor, limit, sort_column=sort_column
+            stmt, self._db, cursor, limit, sort_column="ai_score" if use_score else None
         )
 
     async def update(
@@ -254,7 +300,8 @@ class TalentPoolRepository:
             select(TalentPoolProfiles)
             .where(TalentPoolProfiles.parsed_submission_id.is_not(None))
             .where(TalentPoolProfiles.sourced_for_job_id == job_id)
-            .where(TalentPoolProfiles.ai_score.is_(None))
+            # Its score for THIS job (plan 5B): a score it got for another job does not count.
+            .where(_entry_value(TalentPoolJobEntry.ai_score, job_id).is_(None))
         )
         result = await self._db.execute(stmt)
         return list(result.scalars().all())

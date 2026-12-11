@@ -332,3 +332,91 @@ describe('TalentPoolPage, uploading a CV that may already be in the pool', () =>
     expect(screen.getByRole('link', { name: 'Upgrade plan' })).toBeInTheDocument()
   })
 })
+
+describe('TalentPoolPage, status per job and removing from the pool', () => {
+  const OWN = { id: 'p-own', candidate_name: 'Own Ola', status: 'new', source: 'email', created_at: '2026-10-01T10:00:00Z', ownership: 'own_sourced', removed_from_pool: false }
+  const ELEVARE = { id: 'p-elevare', candidate_name: 'Elevare Efe', status: 'new', source: 'email', created_at: '2026-10-01T10:00:00Z', ownership: 'admin_sourced', removed_from_pool: false }
+  const REMOVED = { id: 'p-removed', candidate_name: 'Removed Remi', status: 'archived', source: 'email', created_at: '2026-10-01T10:00:00Z', ownership: 'own_sourced', removed_from_pool: true }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    AUTH.user = { role: 'EMPLOYER' }
+    api.get.mockImplementation(async (url) => {
+      if (url === '/api/v1/jobs/mine') return { data: { items: [{ id: 'job-1', title: 'Accountant' }] } }
+      if (url === LIST_URL) return { data: { items: [OWN, ELEVARE, REMOVED], next_cursor: null, total: 3 } }
+      return { data: { items: [], next_cursor: null } }
+    })
+    api.patch.mockResolvedValue({ data: {} })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+  })
+
+  it('sets a status for the job being viewed', async () => {
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByRole('option', { name: 'Accountant' })
+    fireEvent.change(screen.getByDisplayValue(/pipeline view/i), { target: { value: 'job-1' } })
+    await screen.findByText('Own Ola')
+
+    const [moveTo] = screen.getAllByDisplayValue('Move to…')
+    fireEvent.change(moveTo, { target: { value: 'shortlisted' } })
+
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith(
+      '/api/v1/talent-pool/p-own/status', { status: 'shortlisted', job_id: 'job-1' }
+    ))
+  })
+
+  it('offers Remove from pool only on the company\'s own CVs, not Elevare\'s', async () => {
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+
+    expect(screen.getAllByRole('button', { name: /Remove from pool/ })).toHaveLength(1)
+    expect(screen.getByRole('button', { name: /Return to pool/ })).toBeInTheDocument()
+    expect(screen.queryByDisplayValue('Move to…')).not.toBeInTheDocument()
+  })
+
+  it('lets an admin, and only an admin, promote a CV that is still in the pool', async () => {
+    AUTH.user = { role: 'ADMIN' }
+    const { unmount } = render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+    expect(screen.getAllByRole('button', { name: /^Promote$/ })).toHaveLength(2) // not the removed one
+    unmount()
+
+    AUTH.user = { role: 'EMPLOYER' }
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+    expect(screen.queryByRole('button', { name: /^Promote$/ })).not.toBeInTheDocument()
+  })
+
+  it('removes a CV after asking, and shows it as removed', async () => {
+    api.post.mockResolvedValue({ data: { status: 'archived', removed_from_pool: true } })
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+
+    fireEvent.click(screen.getByRole('button', { name: /Remove from pool/ }))
+
+    expect(window.confirm).toHaveBeenCalled()
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/api/v1/talent-pool/p-own/remove-from-pool'))
+    expect(await screen.findAllByRole('button', { name: /Return to pool/ })).toHaveLength(2)
+  })
+
+  it('returns a removed CV without asking', async () => {
+    api.post.mockResolvedValue({ data: { status: 'new', removed_from_pool: false } })
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Removed Remi')
+
+    fireEvent.click(screen.getByRole('button', { name: /Return to pool/ }))
+
+    expect(window.confirm).not.toHaveBeenCalled()
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/api/v1/talent-pool/p-removed/return-to-pool'))
+  })
+
+  it('offers pool statuses in the pool and job statuses in a job', async () => {
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+    expect(screen.getByRole('option', { name: 'Removed from pool' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Shortlisted' })).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByDisplayValue(/pipeline view/i), { target: { value: 'job-1' } })
+    await waitFor(() => expect(lastListParams().job_id).toBe('job-1'))
+    expect((await screen.findAllByRole('option', { name: 'Shortlisted' })).length).toBeGreaterThan(0)
+  })
+})

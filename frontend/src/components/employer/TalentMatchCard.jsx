@@ -126,7 +126,8 @@ export default function TalentMatchCard({ match, jobId, hasCredits, onCreditSpen
     setShowShortlistConfirm(false)
     setShortlistState('saving')
     try {
-      await api.patch(`/api/v1/talent-pool/${match.profile_id}/status`, { status: 'shortlisted' })
+      // Shortlisted for this job only (a CV has a status per job).
+      await api.patch(`/api/v1/talent-pool/${match.profile_id}/status`, { status: 'shortlisted', job_id: jobId })
       setShortlistState('done')
     } catch {
       setShortlistState('idle')
