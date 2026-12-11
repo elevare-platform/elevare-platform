@@ -100,12 +100,14 @@ class RescoreService:
             ) + await self._repo.count_pipeline(job_id, now)
 
         plan = await self._plan(candidates)
+        await self._mirror_pool_rows(job_id, [row for _, row, _ in plan["reparse"]])
         await self._db.commit()
         started = self._start(plan)
         # Rows that could not be queued say so, rather than sitting as "waiting".
         if plan["queue_failed"]:
             for _, row in plan["queue_failed"]:
                 row.ai_score_failure = SCORING_FAILED
+            await self._mirror_pool_rows(job_id, [row for _, row in plan["queue_failed"]])
             await self._db.commit()
 
         done = len(plan["scoring"]) + len(plan["reparse"]) - len(plan["queue_failed"])
@@ -186,6 +188,15 @@ class RescoreService:
             self._reset(row)
             plan["reparse"].append((kind, row, submission.id))
         return plan
+
+    async def _mirror_pool_rows(self, job_id: uuid.UUID, rows) -> None:
+        """Plan 5B: a pool CV's score change for this job also goes to its entry for it."""
+        from app.modules.talent_pool import job_entries
+        from app.modules.talent_pool.models import TalentPoolProfiles
+
+        for row in rows:
+            if isinstance(row, TalentPoolProfiles):
+                await job_entries.mirror(self._db, row, result_for_job_id=job_id)
 
     @staticmethod
     def _reset(row) -> None:

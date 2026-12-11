@@ -34,7 +34,7 @@ from sqlalchemy.orm import aliased, defer, selectinload
 from app.core.exceptions import JobNotFoundError, PlatformError
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import ParsedCVSubmission
-from app.modules.talent_pool import dedupe
+from app.modules.talent_pool import dedupe, job_entries
 from app.modules.talent_pool.enums import SourceType, TalentPoolStatus
 from app.modules.talent_pool.models import (
     JobShortlistResult,
@@ -483,6 +483,7 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
     ai_repo = AIRepository(db)
     job_hash = job_scoring_hash(job)
     scope = run.scope
+    started_by = run.started_by
     while time.monotonic() - started < budget_seconds:
         status = (
             await db.execute(select(JobShortlistRun.status).where(JobShortlistRun.id == run_id))
@@ -559,6 +560,8 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
                     "ai_score_computed_at": _now(),
                 },
             )
+            # Plan 5B: the CV's entry for this job (the CV itself or its copy).
+            await job_entries.mirror(db, added, result_for_job_id=job.id, added_by=started_by)
             await _set(
                 db, result, run_id, ADDED, "added", score=reasoning.score, added_profile_id=added.id
             )

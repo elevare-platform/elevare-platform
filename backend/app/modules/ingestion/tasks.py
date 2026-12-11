@@ -682,7 +682,7 @@ async def _process_attachment(
     from app.modules.ai.enums import CVParsingStatus
     from app.modules.ai.tasks import run_full_pipeline_task
     from app.modules.ingestion.repository import IngestionRepository
-    from app.modules.talent_pool import dedupe
+    from app.modules.talent_pool import dedupe, job_entries
     from app.modules.talent_pool.models import TalentPoolProfiles
     from app.modules.users.enums import UserRole
     from app.modules.users.models import User
@@ -758,6 +758,7 @@ async def _process_attachment(
             return "deduplicated"
         if decision.action == "attach":
             decision.existing.sourced_for_job_id = sourced_for_job_id
+            await job_entries.mirror(db, decision.existing, added_by=owner_id)
             await db.commit()
             return "deduplicated"
 
@@ -784,6 +785,8 @@ async def _process_attachment(
                 organization_id=company_id,
             )
             db.add(profile)
+            await db.flush()
+            await job_entries.mirror(db, profile, added_by=owner_id)
             await db.commit()
             from app.modules.ai.tasks import generate_talent_pool_embedding_task
 
@@ -801,16 +804,17 @@ async def _process_attachment(
     await db.flush()
 
     if owner_id:
-        db.add(
-            TalentPoolProfiles(
-                parsed_submission_id=submission.id,
-                source=source_value,
-                source_note=source_note,
-                sourced_for_job_id=sourced_for_job_id,
-                added_by=owner_id,
-                organization_id=company_id,
-            )
+        new_profile = TalentPoolProfiles(
+            parsed_submission_id=submission.id,
+            source=source_value,
+            source_note=source_note,
+            sourced_for_job_id=sourced_for_job_id,
+            added_by=owner_id,
+            organization_id=company_id,
         )
+        db.add(new_profile)
+        await db.flush()
+        await job_entries.mirror(db, new_profile, added_by=owner_id)
         # Commit the submission and its profile together BEFORE the slow upload below: this
         # releases the lock and lets a second copy of the same CV (a manual upload, another
         # mailbox) find this one while it is still being stored and parsed.

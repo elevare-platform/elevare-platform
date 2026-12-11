@@ -25,7 +25,7 @@ from app.modules.auth.service import AuthService
 from app.modules.candidates.enums import VisibilityStatus
 from app.modules.jobs.repository import JobRepository
 from app.modules.seen.service import SeenService
-from app.modules.talent_pool import dedupe
+from app.modules.talent_pool import dedupe, job_entries
 from app.modules.talent_pool.enums import TalentPoolStatus
 from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.repository import TalentPoolRepository
@@ -372,6 +372,7 @@ class TalentPoolService:
             # job's pipeline, rather than becoming a second profile.
             profile = decision.existing
             profile.sourced_for_job_id = data.sourced_for_job_id
+            await job_entries.mirror(self._db, profile, added_by=current_user.id)
             await self._db.commit()
             if can_auto_score:
                 score_talent_pool_profile_task.delay(str(profile.id))
@@ -391,6 +392,7 @@ class TalentPoolService:
                 "status": TalentPoolStatus.NEW.value,
             }
         )
+        await job_entries.mirror(self._db, profile, added_by=current_user.id)
         await self._db.commit()
         # Only after the commit: a worker cannot see rows that are not committed yet.
         staged.dispatch()
@@ -791,6 +793,7 @@ class TalentPoolService:
         profile = await self._repo.update(profile_id, {"status": data.status})
         if not profile:
             raise SubmissionNotFound()
+        await job_entries.mirror(self._db, profile)  # plan 5B: the status for its job
 
         # Send email notification when shortlisted, if email is available
         if data.status == TalentPoolStatus.SHORTLISTED.value:
