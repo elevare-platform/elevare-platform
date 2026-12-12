@@ -434,11 +434,24 @@ class ApplicationService:
         new_status: str,
         updated_by: uuid.UUID,
         background_tasks: BackgroundTasks,
+        current_user_role: str | None = None,
     ) -> ApplicationResponse:
-        """Transition an application to a new status. Fires a status update email."""
+        """Transition an application to a new status. Fires a status update email.
+
+        Only someone in the company that posted the job (or an admin) may: anyone else gets a
+        404, so the answer never reveals that the application exists. The transition itself is
+        unchanged."""
         application = await self._app_repo.get_by_id(application_id)
         if not application:
             raise ApplicationNotFound()
+        # Read these now: the ownership check below loads the job and user again, which can
+        # leave the application's relationships needing a lazy load (not allowed in async).
+        candidate_email = application.candidate.email
+        job_title = application.job.title
+        try:
+            await self._owned_job_applicant(application.job_id, updated_by, current_user_role)
+        except PermissionDeniedException:
+            raise ApplicationNotFound() from None
 
         allowed = self.VALID_TRANSITIONS.get(application.status, [])
         if new_status not in allowed:
@@ -456,12 +469,15 @@ class ApplicationService:
         email_service = get_email_service()
         background_tasks.add_task(
             email_service.send_status_update,
-            application.candidate.email,  # candidate is now a User
-            application.job.title,
+            candidate_email,  # candidate is now a User
+            job_title,
             new_status,
         )
         await self._db.commit()
 
+        # update() refreshes the row, which drops its eager-loaded job and candidate; load
+        # them again here so building the response never needs a lazy load.
+        updated = await self._app_repo.get_by_id(updated.id, reload=True)
         return ApplicationResponse.from_application(updated)
 
     async def has_applied(self, candidate_id: uuid.UUID, job_id: uuid.UUID) -> bool:

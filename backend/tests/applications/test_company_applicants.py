@@ -59,6 +59,31 @@ async def test_another_company_is_still_refused(client, db_session):
 
 
 @pytest.mark.asyncio
+async def test_only_the_posting_company_or_an_admin_can_change_an_applicants_status(
+    client, db_session
+):
+    """Before, any employer could move any application and email the candidate about it."""
+    poster, colleague, stranger, job, application = await setup(db_session)
+    admin = await saved(db_session, make_admin())
+    url = f"/api/v1/applications/{application.id}/status"
+
+    refused = await client.patch(url, json={"new_status": "REVIEWING"}, headers=headers(stranger))
+    assert refused.status_code == 404  # never reveals that the application exists
+    await db_session.refresh(application)
+    assert application.status == "SUBMITTED"
+
+    by_colleague = await client.patch(
+        url, json={"new_status": "REVIEWING"}, headers=headers(colleague)
+    )
+    assert by_colleague.status_code == 200
+    assert by_colleague.json()["status"] == "REVIEWING"
+
+    by_admin = await client.patch(url, json={"new_status": "SHORTLISTED"}, headers=headers(admin))
+    assert by_admin.status_code == 200
+    assert by_admin.json()["status"] == "SHORTLISTED"
+
+
+@pytest.mark.asyncio
 async def test_the_poster_and_an_admin_still_see_them(client, db_session):
     poster, _, _, job, _ = await setup(db_session)
     admin = await saved(db_session, make_admin())
