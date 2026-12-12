@@ -329,10 +329,7 @@ class ApplicationService:
 
             raise JobNotFoundError()
 
-        # Ownership check — skipped for admins
-        if current_user_role != UserRole.ADMIN.value:
-            if job.employer_id != current_user_id:
-                raise PermissionDeniedException()
+        await self._assert_may_see_applicants(job, current_user_id, current_user_role)
 
         seen = SeenService(self._db)
         baseline = await seen.baseline(current_user_id)
@@ -379,15 +376,30 @@ class ApplicationService:
     async def _owned_job_applicant(
         self, job_id: uuid.UUID, current_user_id: uuid.UUID, current_user_role: str
     ):
-        """The job, if the caller may see its applicants (its owner, or an admin)."""
+        """The job, if the caller may see its applicants (its company, or an admin)."""
         job = await self._job_repo.get_by_id(job_id)
         if not job:
             from app.core.exceptions import JobNotFoundError
 
             raise JobNotFoundError()
-        if current_user_role != UserRole.ADMIN.value and job.employer_id != current_user_id:
-            raise PermissionDeniedException()
+        await self._assert_may_see_applicants(job, current_user_id, current_user_role)
         return job
+
+    async def _assert_may_see_applicants(
+        self, job: Job, current_user_id: uuid.UUID, current_user_role: str
+    ) -> None:
+        """Anyone in the company of the employer who posted the job may see its applicants
+        (docs/08_DECISIONS.md D2, ``can_manage_job``), and an admin may see any job's. Raises
+        PermissionDeniedException otherwise. ``job.employer`` is loaded by
+        ``JobRepository.get_by_id``."""
+        if current_user_role == UserRole.ADMIN.value:
+            return
+        from app.core.ownership import can_manage_job
+        from app.modules.users.models import User
+
+        user = await self._db.get(User, current_user_id)
+        if user is None or not can_manage_job(user, job):
+            raise PermissionDeniedException()
 
     async def new_applicants_count(
         self, job_id: uuid.UUID, current_user_id: uuid.UUID, current_user_role: str

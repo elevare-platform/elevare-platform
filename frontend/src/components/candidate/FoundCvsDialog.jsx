@@ -124,12 +124,13 @@ function FoundCvsBox({ found, onClose, onAnswer, onAdded }) {
  * FoundCvsPrompt - opens FoundCvsDialog by itself, once for each CV found (the candidate's first
  * visit after verifying their email, or their next login for older accounts).
  */
-export function FoundCvsPrompt({ userId, foundCvs, onAdded }) {
+export function FoundCvsPrompt({ userId, foundCvs, onAdded, ready = true }) {
   const { found, loading, answer } = foundCvs
   const [open, setOpen] = useState(false)
-  // Decided once, as soon as the list has loaded (during render, not in an effect).
+  // Decided once, as soon as the list has loaded and the page is ready for it (``ready`` is
+  // false while the first-login tour is still to come), during render, not in an effect.
   const [decided, setDecided] = useState(false)
-  if (!decided && !loading && userId) {
+  if (!decided && ready && !loading && userId) {
     setDecided(true)
     if (unseenFoundCvs(found, userId).length > 0) setOpen(true)
   }

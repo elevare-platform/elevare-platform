@@ -67,6 +67,15 @@ describe('FoundCvsPrompt', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
 
+  it('waits for the first-login tour, then opens', async () => {
+    const foundCvs = { found: FOUND.slice(0, 1), loading: false, answer: vi.fn() }
+    const view = render(<FoundCvsPrompt userId="u2" foundCvs={foundCvs} ready={false} />)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    view.rerender(<FoundCvsPrompt userId="u2" foundCvs={foundCvs} ready />)
+    expect(await screen.findByRole('dialog', { name: 'We found a CV of yours' })).toBeInTheDocument()
+  })
+
   it('stays closed when nothing was found', () => {
     render(<FoundCvsPrompt userId="u1" foundCvs={{ found: [], loading: false, answer: vi.fn() }} />)
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
