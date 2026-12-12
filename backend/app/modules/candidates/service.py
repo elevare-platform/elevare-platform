@@ -35,6 +35,8 @@ from app.modules.candidates.schema import (
     CertificationResponse,
     EducationCreateSchema,
     EducationResponse,
+    FoundCvResponse,
+    FoundCvsAnswerResponse,
     ProfileResponse,
     UpdateProfileSchema,
     WorkExperienceCreateSchema,
@@ -560,7 +562,11 @@ class CandidateService:
         return self._db.get(CandidateCvs, cv_id)
 
     async def upload_cv(
-        self, user_id: uuid.UUID, file: bytes, filename: str
+        self,
+        user_id: uuid.UUID,
+        file: bytes,
+        filename: str,
+        known_parsed_data: dict | None = None,
     ) -> CandidateCvsResponse:
         """Validate, upload, and persist a candidate CV.
 
@@ -572,6 +578,8 @@ class CandidateService:
             user_id: UUID of the authenticated candidate.
             file: Raw file bytes.
             filename: Original filename from the upload.
+            known_parsed_data: what was already read from this very file (a CV Elevare held of
+                the candidate, added from an offer), so it is not read, and paid for, again.
 
         Returns:
         -------
@@ -637,9 +645,9 @@ class CandidateService:
                 except Exception:
                     pass
 
-            if cached:
-                logger.info("CV ALREADY PARSED IN REDIS")
-                parsed_data = json.loads(cached)
+            parsed_data = json.loads(cached) if cached else known_parsed_data
+            if parsed_data:
+                logger.info("CV ALREADY PARSED")
                 submission = ParsedCVSubmission(
                     uploaded_by=user_id,
                     filename=filename,
@@ -754,6 +762,92 @@ class CandidateService:
 
         await self._repo.set_default_cv(profile.id, cv_id)
         await self._db.commit()
+
+    # ------------------------------------------------------------------
+    # CVs Elevare already held of this candidate (talent_pool/person_links.py)
+    # ------------------------------------------------------------------
+
+    async def found_cvs(self, user) -> list[FoundCvResponse]:
+        """The CVs Elevare already held of this candidate that they have not answered yet.
+
+        Links any copy not linked yet first: this is how older accounts are linked at their next
+        login, and how a copy imported after the candidate signed up is caught."""
+        from app.modules.talent_pool.person_links import link_for_candidate, open_offers
+
+        profile = await self._repo.get_by_user_id(user.id)
+        if profile is None:
+            raise ProfileNotFoundException()
+        if await link_for_candidate(self._db, user, profile.id):
+            await self._db.commit()
+        return [
+            FoundCvResponse(id=copy.id, filename=submission.filename, received_at=copy.created_at)
+            for copy, submission in await open_offers(self._db, profile.id)
+        ]
+
+    async def answer_found_cvs(
+        self, user, add: list[uuid.UUID], decline: list[uuid.UUID]
+    ) -> FoundCvsAnswerResponse:
+        """Add the chosen found CVs to the candidate's CVs and close the others. Either way the
+        copies stay linked and hidden from employers. Each CV is added in its own transaction, so
+        one that fails leaves those before it added and itself still on offer.
+
+        Raises ``ValidationException`` (FOUND_CV_LIMIT) when adding them would pass the 5-CV
+        limit, before anything is changed, and NotFoundException for an id that is not one of
+        this candidate's open offers."""
+        from app.core.exceptions import NotFoundException
+        from app.modules.ai.enums import CVParsingStatus
+        from app.modules.talent_pool.person_links import lock_offer, open_offers
+
+        add = list(dict.fromkeys(add))
+        decline = [profile_id for profile_id in dict.fromkeys(decline) if profile_id not in add]
+        profile = await self._repo.get_by_user_id(user.id)
+        if profile is None:
+            raise ProfileNotFoundException()
+
+        open_ids = {copy.id for copy, _ in await open_offers(self._db, profile.id)}
+        unknown = [profile_id for profile_id in [*add, *decline] if profile_id not in open_ids]
+        if unknown:
+            raise NotFoundException(
+                "That CV is not waiting for your answer. Refresh the page and try again.",
+                code="FOUND_CV_NOT_FOUND",
+            )
+        if add and await self._repo.count_cvs(profile.id) + len(add) > 5:
+            raise ValidationException(
+                message="You can keep up to 5 CVs. Choose fewer, or delete a CV first.",
+                code="FOUND_CV_LIMIT",
+            )
+
+        now = datetime.now(UTC)
+        added: list[CandidateCvsResponse] = []
+        for profile_id in add:
+            row = await lock_offer(self._db, profile.id, profile_id)
+            if row is None:
+                await self._db.rollback()  # answered meanwhile (another tab): nothing to do
+                continue
+            copy, submission = row
+            copy.offer_answered_at = now
+            known = (
+                submission.parsed_data
+                if submission.parse_status == CVParsingStatus.COMPLETED.value
+                else None
+            )
+            try:
+                file = await self._storage.download_file(submission.r2_key)
+                # Commits the new CV and the answer together.
+                added.append(
+                    await self.upload_cv(
+                        user.id, file, submission.filename, known_parsed_data=known
+                    )
+                )
+            except Exception:
+                await self._db.rollback()
+                raise
+        for profile_id in decline:
+            row = await lock_offer(self._db, profile.id, profile_id)
+            if row is not None:
+                row[0].offer_answered_at = now
+        await self._db.commit()
+        return FoundCvsAnswerResponse(added=added, declined=len(decline))
 
     async def get_cvs(self, user_id: uuid.UUID) -> list[CandidateCvsResponse]:
         """Return all CVs for the authenticated candidate."""

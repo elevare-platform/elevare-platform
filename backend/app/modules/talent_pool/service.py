@@ -26,7 +26,7 @@ from app.modules.auth.service import AuthService
 from app.modules.candidates.enums import VisibilityStatus
 from app.modules.jobs.repository import JobRepository
 from app.modules.seen.service import SeenService
-from app.modules.talent_pool import dedupe, job_entries
+from app.modules.talent_pool import dedupe, job_entries, person_links
 from app.modules.talent_pool.enums import TalentPoolStatus
 from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.repository import TalentPoolRepository
@@ -529,12 +529,21 @@ class TalentPoolService:
             if job_id
             else None
         )
+        # On a job's pipeline: the CVs whose person also applied for it (one person, two rows).
+        applied = (
+            await person_links.applied_profile_ids(
+                self._db, job_id, [profile.id for profile in result["items"]]
+            )
+            if job_id
+            else set()
+        )
 
         enriched = []
         for profile in result["items"]:
             resp = TalentPoolProfileResponse.model_validate(profile)
             resp = await self._enrich(profile, resp)
             resp.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
+            resp.also_applied = profile.id in applied
             if entries is not None:
                 job_entries.show_for_job(resp, profile, entries.get(profile.id))
             resp.is_new = (

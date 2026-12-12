@@ -95,6 +95,28 @@ class CandidateCvsResponse(BaseModel):
     url: str | None = None  # populated on demand via presigned URL
 
 
+class FoundCvResponse(BaseModel):
+    """A CV Elevare already held of this candidate (sent by email or added by Elevare before they
+    signed up), offered for them to add to their CVs."""
+
+    id: UUID
+    filename: str
+    received_at: datetime
+
+
+class FoundCvsAnswer(BaseModel):
+    """The candidate's answer to the found CVs: which to add, which to leave out. Ids not listed
+    stay on offer."""
+
+    add: list[UUID] = Field(default_factory=list, max_length=20)
+    decline: list[UUID] = Field(default_factory=list, max_length=20)
+
+
+class FoundCvsAnswerResponse(BaseModel):
+    added: list[CandidateCvsResponse]
+    declined: int
+
+
 class CandidateDocumentsResponse(BaseModel):
     """Response schema for a candidate supporting document record."""
 

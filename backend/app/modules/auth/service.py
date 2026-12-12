@@ -454,11 +454,31 @@ class AuthService:
 
         await self._db.commit()
 
+        # Read before linking: a failed link rolls back, which expires the user object.
+        role = user.role
+        if role == UserRole.CANDIDATE.value:
+            await self._link_imported_cvs(user)
+
         if role_changed:
             return MessageResponse(
-                message=f"Email verified. Your account is now a {user.role.lower()} account"
+                message=f"Email verified. Your account is now a {role.lower()} account"
             )
         return MessageResponse(message="Email verified successfully")
+
+    async def _link_imported_cvs(self, user) -> None:
+        """Link the CVs Elevare already holds of this newly verified candidate to their account
+        (talent_pool/person_links.py). Never fails the verification, which is already saved: a
+        copy missed here is linked when the candidate's screens next ask for their offers."""
+        from app.modules.candidates.repository import CandidateRepository
+        from app.modules.talent_pool.person_links import link_for_candidate
+
+        try:
+            profile = await CandidateRepository(self._db).get_by_user_id(user.id)
+            if profile is not None and await link_for_candidate(self._db, user, profile.id):
+                await self._db.commit()
+        except Exception:
+            logger.exception("Could not link imported CVs to candidate %s", user.id)
+            await self._db.rollback()
 
     async def create_invite(
         self,

@@ -150,6 +150,7 @@ async def update_application_status(
         new_status=data.new_status.value,
         updated_by=current_user.id,
         background_tasks=background_tasks,
+        current_user_role=current_user.role,
     )
 
 

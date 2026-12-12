@@ -36,6 +36,9 @@ class ApplicationResponse(BaseModel):
     # application made after they first used the markers (docs/08_DECISIONS.md, item 35).
     # Only set on the employer's list of a job's applicants.
     is_new: bool = False
+    # This applicant is also a CV in the job's pipeline (the email in that CV is their account
+    # email): one person, two rows. Only set on the employer's list of a job's applicants.
+    also_in_pipeline: bool = False
     # AI match score — null until background task computes it
     match_score: int | None = None
     score_computed_at: datetime | None = None
@@ -163,6 +166,7 @@ class CandidateApplicationResponse(ApplicationResponse):
         self.ai_score_failure = None
         self.match_score = None
         self.score_computed_at = None
+        self.also_in_pipeline = False  # about the employer's pipeline, not for the candidate
         return self
 
 

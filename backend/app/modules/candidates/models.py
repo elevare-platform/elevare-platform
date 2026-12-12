@@ -141,6 +141,9 @@ class CandidateProfile(BaseModel):
         "TalentPoolProfiles",
         back_populates="candidate_profile",
         uselist=False,
+        # Named because a pool row has a second link to a candidate: the imported copy of the
+        # same person (``TalentPoolProfiles.linked_candidate_profile_id``).
+        foreign_keys="TalentPoolProfiles.candidate_profile_id",
     )
     match_notifications: Mapped[list[MatchNotification]] = relationship(
         "MatchNotification",

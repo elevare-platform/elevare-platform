@@ -8,6 +8,9 @@ import Navbar from '@/components/layout/Navbar'
 import Footer from '@/components/layout/Footer'
 import { Button } from '@/components/ui/button'
 import { ProfileStrengthBar } from '@/components/candidate/ProfileStrengthBar'
+import { FoundCvsPrompt } from '@/components/candidate/FoundCvsDialog'
+import { useFoundCvs } from '@/hooks/useFoundCvs'
+import { useOnboarding } from '@/hooks/useOnboarding'
 import { useCandidateTour } from '@/components/onboarding/useCandidateTour'
 import { useCandidateProfile } from '@/hooks/useCandidateProfile'
 import { useCandidateIntroductions } from '@/hooks/useCandidateIntroductions'
@@ -75,8 +78,21 @@ function Skeleton({ className }) {
 // ─── CandidateDashboardPage ───────────────────────────────────────────────────
 
 export default function CandidateDashboardPage() {
-  const { user } = useAuth()
-  const { profile, loading: profileLoading } = useCandidateProfile()
+  const { user, updateUser } = useAuth()
+  const { profile, loading: profileLoading, refetch: refetchProfile } = useCandidateProfile()
+  // CVs Elevare already held of this candidate: offered once in a pop-up (FoundCvsPrompt),
+  // after the first-login tour (the user, 2026-12-12): it waits while the tour is still to come
+  // and opens once the tour is finished or skipped.
+  const foundCvs = useFoundCvs()
+  const { loaded: onboardingLoaded, tourStatus } = useOnboarding()
+  const tourSettled = onboardingLoaded && tourStatus !== 'PENDING'
+  const handleFoundCvsAdded = useCallback(() => {
+    refetchProfile()
+    // An added CV can complete the profile; refresh the flag the apply buttons read.
+    api.get('/api/v1/candidates/me')
+      .then(({ data }) => updateUser({ is_profile_complete: data.is_profile_complete }))
+      .catch(() => {})
+  }, [refetchProfile, updateUser])
   const { introductions, loading: introsLoading } = useCandidateIntroductions()
   const pendingIntros = introductions.filter((i) => i.status === 'PENDING').length
 
@@ -128,6 +144,12 @@ export default function CandidateDashboardPage() {
   return (
     <div className="min-h-screen flex flex-col bg-surface-muted">
       <Navbar />
+      <FoundCvsPrompt
+        userId={user?.id}
+        foundCvs={foundCvs}
+        onAdded={handleFoundCvsAdded}
+        ready={tourSettled}
+      />
 
       <main className="flex-1 pt-16">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 py-10 space-y-8">

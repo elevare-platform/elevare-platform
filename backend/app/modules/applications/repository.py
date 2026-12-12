@@ -34,13 +34,20 @@ class ApplicationRepository:
             selectinload(Application.candidate).selectinload(User.candidate_profile),
         ]
 
-    async def get_by_id(self, application_id: uuid.UUID) -> Application | None:
-        """Fetch an application by its primary key with all relationships eager-loaded."""
+    async def get_by_id(
+        self, application_id: uuid.UUID, *, reload: bool = False
+    ) -> Application | None:
+        """Fetch an application by its primary key with all relationships eager-loaded.
+
+        reload=True loads it again even if this session already holds a copy (for example one
+        a refresh left without its relationships)."""
         stmt = (
             select(Application)
             .where(Application.id == application_id)
             .options(*self._base_options())
         )
+        if reload:
+            stmt = stmt.execution_options(populate_existing=True)
         result = await self._db.execute(stmt)
         return result.scalar_one_or_none()
 

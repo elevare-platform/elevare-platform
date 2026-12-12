@@ -47,13 +47,24 @@ def _status_for_job_is(status: str, job_id: uuid.UUID):
 
 
 def still_in_pool():
-    """SQL: the CV has not been taken out with "Remove from pool", so it may be offered (Talent
-    Matches, candidate search). A registered candidate's own row always counts: it cannot be
-    removed, so an old "archived" on it must not hide them with no way back."""
-    return sa.or_(
-        TalentPoolProfiles.candidate_profile_id.is_not(None),
-        TalentPoolProfiles.status != TalentPoolStatus.ARCHIVED.value,
+    """SQL: the CV may be offered (Talent Matches, candidate search): it has not been taken out
+    with "Remove from pool", and it is not an imported copy of someone who now has their own
+    account (``not_linked_to_candidate``). A registered candidate's own row always counts: it
+    cannot be removed, so an old "archived" on it must not hide them with no way back."""
+    return sa.and_(
+        sa.or_(
+            TalentPoolProfiles.candidate_profile_id.is_not(None),
+            TalentPoolProfiles.status != TalentPoolStatus.ARCHIVED.value,
+        ),
+        not_linked_to_candidate(),
     )
+
+
+def not_linked_to_candidate():
+    """SQL: the CV is not an imported copy linked to the same person's own account. A linked copy
+    is never offered to employers: the person's own row, under their own sharing choice, is.
+    Decision of 2026-12-11 in docs/08_DECISIONS.md (talent_pool/person_links.py)."""
+    return TalentPoolProfiles.linked_candidate_profile_id.is_(None)
 
 
 def owned_by(viewer_id: uuid.UUID, viewer_org_id: uuid.UUID | None):
@@ -173,6 +184,8 @@ class TalentPoolRepository:
         )
         if job_id:
             stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
+        elif not is_admin:
+            stmt = stmt.where(not_linked_to_candidate())  # as ``list`` does for the pool
         return (await self._db.execute(stmt)).scalar_one()
 
     async def visible_profile_exists(
@@ -291,6 +304,10 @@ class TalentPoolRepository:
                 sort_expression=entry_score if use_score else None,
             )
 
+        if not is_admin:
+            # The pool, browsed by an employer: an imported copy of someone who now has their own
+            # account is not shown (it stays in any job pipeline it is in, above). Admins see all.
+            stmt = stmt.where(not_linked_to_candidate())
         if status:
             stmt = stmt.where(TalentPoolProfiles.status == status)
         if min_score is not None:

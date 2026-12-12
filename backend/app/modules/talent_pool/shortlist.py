@@ -245,6 +245,8 @@ async def rank(db: AsyncSession, job, scope: str, limit: int) -> list[tuple[Tale
                 TalentPoolProfiles.candidate_profile_id.is_(None),
                 TalentPoolProfiles.profile_embedding.is_not(None),
                 TalentPoolProfiles.status != TalentPoolStatus.ARCHIVED.value,
+                # Not an imported copy of someone who now has their own account (2026-12-11).
+                TalentPoolProfiles.linked_candidate_profile_id.is_(None),
                 TalentPoolProfiles.source != SourceType.INTERVIEW_INVITE.value,
                 ParsedCVSubmission.parse_status == CVParsingStatus.COMPLETED.value,
                 in_scope,

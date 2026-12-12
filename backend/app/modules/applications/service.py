@@ -329,10 +329,7 @@ class ApplicationService:
 
             raise JobNotFoundError()
 
-        # Ownership check — skipped for admins
-        if current_user_role != UserRole.ADMIN.value:
-            if job.employer_id != current_user_id:
-                raise PermissionDeniedException()
+        await self._assert_may_see_applicants(job, current_user_id, current_user_role)
 
         seen = SeenService(self._db)
         baseline = await seen.baseline(current_user_id)
@@ -349,12 +346,19 @@ class ApplicationService:
         opened = await seen.opened_application_ids(
             current_user_id, [application.id for application in paginated["items"]]
         )
+        # The applicants who are also a CV in this job's pipeline (one person, two rows).
+        from app.modules.talent_pool.person_links import application_ids_in_pipeline
+
+        in_pipeline = await application_ids_in_pipeline(
+            self._db, job_id, [application.id for application in paginated["items"]]
+        )
 
         # Resolve presigned CV URLs for each application concurrently
         items = []
         for application in paginated["items"]:
             cv_url = await self._resolve_cv_url(application.cv_id)
             response = ApplicationResponse.from_application(application, cv_url=cv_url)
+            response.also_in_pipeline = application.id in in_pipeline
             response.is_new = (
                 baseline is not None
                 and application.created_at > baseline
@@ -372,15 +376,30 @@ class ApplicationService:
     async def _owned_job_applicant(
         self, job_id: uuid.UUID, current_user_id: uuid.UUID, current_user_role: str
     ):
-        """The job, if the caller may see its applicants (its owner, or an admin)."""
+        """The job, if the caller may see its applicants (its company, or an admin)."""
         job = await self._job_repo.get_by_id(job_id)
         if not job:
             from app.core.exceptions import JobNotFoundError
 
             raise JobNotFoundError()
-        if current_user_role != UserRole.ADMIN.value and job.employer_id != current_user_id:
-            raise PermissionDeniedException()
+        await self._assert_may_see_applicants(job, current_user_id, current_user_role)
         return job
+
+    async def _assert_may_see_applicants(
+        self, job: Job, current_user_id: uuid.UUID, current_user_role: str
+    ) -> None:
+        """Anyone in the company of the employer who posted the job may see its applicants
+        (docs/08_DECISIONS.md D2, ``can_manage_job``), and an admin may see any job's. Raises
+        PermissionDeniedException otherwise. ``job.employer`` is loaded by
+        ``JobRepository.get_by_id``."""
+        if current_user_role == UserRole.ADMIN.value:
+            return
+        from app.core.ownership import can_manage_job
+        from app.modules.users.models import User
+
+        user = await self._db.get(User, current_user_id)
+        if user is None or not can_manage_job(user, job):
+            raise PermissionDeniedException()
 
     async def new_applicants_count(
         self, job_id: uuid.UUID, current_user_id: uuid.UUID, current_user_role: str
@@ -415,11 +434,24 @@ class ApplicationService:
         new_status: str,
         updated_by: uuid.UUID,
         background_tasks: BackgroundTasks,
+        current_user_role: str | None = None,
     ) -> ApplicationResponse:
-        """Transition an application to a new status. Fires a status update email."""
+        """Transition an application to a new status. Fires a status update email.
+
+        Only someone in the company that posted the job (or an admin) may: anyone else gets a
+        404, so the answer never reveals that the application exists. The transition itself is
+        unchanged."""
         application = await self._app_repo.get_by_id(application_id)
         if not application:
             raise ApplicationNotFound()
+        # Read these now: the ownership check below loads the job and user again, which can
+        # leave the application's relationships needing a lazy load (not allowed in async).
+        candidate_email = application.candidate.email
+        job_title = application.job.title
+        try:
+            await self._owned_job_applicant(application.job_id, updated_by, current_user_role)
+        except PermissionDeniedException:
+            raise ApplicationNotFound() from None
 
         allowed = self.VALID_TRANSITIONS.get(application.status, [])
         if new_status not in allowed:
@@ -437,12 +469,15 @@ class ApplicationService:
         email_service = get_email_service()
         background_tasks.add_task(
             email_service.send_status_update,
-            application.candidate.email,  # candidate is now a User
-            application.job.title,
+            candidate_email,  # candidate is now a User
+            job_title,
             new_status,
         )
         await self._db.commit()
 
+        # update() refreshes the row, which drops its eager-loaded job and candidate; load
+        # them again here so building the response never needs a lazy load.
+        updated = await self._app_repo.get_by_id(updated.id, reload=True)
         return ApplicationResponse.from_application(updated)
 
     async def has_applied(self, candidate_id: uuid.UUID, job_id: uuid.UUID) -> bool:

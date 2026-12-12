@@ -18,6 +18,9 @@ from app.modules.candidates.schema import (
     CertificationResponse,
     EducationCreateSchema,
     EducationResponse,
+    FoundCvResponse,
+    FoundCvsAnswer,
+    FoundCvsAnswerResponse,
     ProfileResponse,
     UpdateProfileSchema,
     WorkExperienceCreateSchema,
@@ -108,6 +111,26 @@ async def get_my_cvs(
 ):
     """Return all CVs belonging to the authenticated candidate."""
     return await service.get_cvs(current_user.id)
+
+
+@router.get("/me/found-cvs", response_model=list[FoundCvResponse], status_code=200)
+async def get_found_cvs(
+    current_user: User = Depends(require_role("CANDIDATE")),
+    service: CandidateService = Depends(get_service),
+):
+    """CVs Elevare already held of this candidate (matched on their verified email) that they
+    have not answered yet, for them to add to their CVs. Empty for most candidates."""
+    return await service.found_cvs(current_user)
+
+
+@router.post("/me/found-cvs/answer", response_model=FoundCvsAnswerResponse, status_code=200)
+async def answer_found_cvs(
+    body: FoundCvsAnswer,
+    current_user: User = Depends(require_role("CANDIDATE")),
+    service: CandidateService = Depends(get_service),
+):
+    """Add the chosen found CVs to the candidate's CVs; the ones declined are not offered again."""
+    return await service.answer_found_cvs(current_user, body.add, body.decline)
 
 
 @router.get("/me/cv/{cv_id}/url", response_model=SuccessResponse, status_code=200)
