@@ -2085,8 +2085,11 @@ async def _notify_candidate_new_matches(db, user_id, candidate_embedding) -> Non
     )
     cp = cp_result.scalar_one_or_none()
     tp_profile_id = None
-    # Only a candidate who agreed to share their CV counts as a match on an employer's job.
-    if cp and cp.cv_sharing_consent:
+    # Only a candidate employers may find (a Public profile) counts as a match on an
+    # employer's job (decision of 2026-12-13).
+    from app.modules.candidates.visibility import is_findable_by_employers
+
+    if is_findable_by_employers(cp):
         tp_result = await db.execute(
             _select(TalentPoolProfiles).where(
                 TalentPoolProfiles.candidate_profile_id == cp.id

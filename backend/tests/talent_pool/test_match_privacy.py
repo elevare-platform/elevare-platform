@@ -63,7 +63,7 @@ async def test_the_notification_counts_only_candidates_the_employer_may_see(db_s
     _, sharing = await registered(db_session, axis)
     # None of these may be shown, so none may be counted.
     another_companys = await cv(db_session, stranger, axis, 99)
-    _, not_sharing = await registered(db_session, axis, 99, consent=False)
+    _, not_sharing = await registered(db_session, axis, 99, visibility="APPLIED_ONLY", consent=True)
     removed = await cv(db_session, owner, axis, 99, status="archived")
     applicant, applied = await registered(db_session, axis, 99)
     await make_application(db_session, applicant.id, job.id)
@@ -96,17 +96,20 @@ async def test_no_notification_when_the_only_matches_are_another_companys(db_ses
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("consent", [True, False])
-async def test_a_candidate_is_a_new_match_for_a_job_only_if_they_share_their_cv(
-    db_session, axis, consent
+@pytest.mark.parametrize(
+    ("visibility", "consent", "counted"),
+    [("PUBLIC", False, True), ("APPLIED_ONLY", True, False), ("PRIVATE", True, False)],
+)
+async def test_a_candidate_is_a_new_match_for_a_job_only_if_their_profile_is_public(
+    db_session, axis, visibility, consent, counted
 ):
     owner, _ = await company(db_session)
     job = await job_of(db_session, owner, axis)
-    person, row = await registered(db_session, axis, consent=consent)
+    person, row = await registered(db_session, axis, visibility=visibility, consent=consent)
 
     await ai_tasks._notify_candidate_new_matches(db_session, person.id, direction(axis))
 
-    assert (row.id in await marked(db_session, job)) is consent
+    assert (row.id in await marked(db_session, job)) is counted
     assert await titles(db_session, person)  # the candidate still hears about the job
 
 
@@ -129,13 +132,13 @@ async def test_the_count_of_new_matches_is_only_for_the_jobs_own_company(db_sess
 
 
 @pytest.mark.asyncio
-async def test_a_candidate_who_does_not_share_their_cv_cannot_be_shortlisted_or_emailed(
+async def test_a_candidate_whose_profile_is_not_public_cannot_be_shortlisted_or_emailed(
     db_session, axis, monkeypatch
 ):
     owner, _ = await company(db_session)
     job = await job_of(db_session, owner, axis)
-    _, sharing = await registered(db_session, axis)
-    _, hidden = await registered(db_session, axis, consent=False)
+    _, sharing = await registered(db_session, axis)  # Public, signup box unticked
+    _, hidden = await registered(db_session, axis, visibility="APPLIED_ONLY", consent=True)
     emailed = []
 
     async def record(self, profile):

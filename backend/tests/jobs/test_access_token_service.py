@@ -81,14 +81,18 @@ async def test_create_access_token_defaults_show_cv_false(db_session):
     assert result.show_cv is False
 
 
-async def _make_platform_applicant(db_session, job, *, cv_sharing_consent: bool):
-    """Create a candidate with a CV and an application to `job`."""
+async def _make_platform_applicant(
+    db_session, job, *, visibility: str = "PUBLIC", cv_sharing_consent: bool = False
+):
+    """Create a candidate with a CV and an application to `job`. The signup box defaults to
+    unticked: it decides nothing since 2026-12-13, visibility does."""
     candidate = make_candidate()
     db_session.add(candidate)
     await db_session.flush()
 
     profile = CandidateProfile(
         user_id=candidate.id,
+        visibility=visibility,
         cv_sharing_consent=cv_sharing_consent,
     )
     db_session.add(profile)
@@ -125,7 +129,7 @@ async def test_public_applicants_hides_cv_when_show_cv_false(db_session):
     db_session.add(job)
     await db_session.flush()
 
-    await _make_platform_applicant(db_session, job, cv_sharing_consent=True)
+    await _make_platform_applicant(db_session, job)
 
     token_str = await _create_token(db_session, job, employer, show_cv=False)
 
@@ -136,8 +140,9 @@ async def test_public_applicants_hides_cv_when_show_cv_false(db_session):
 
 
 @pytest.mark.asyncio
-async def test_public_applicants_shows_cv_when_show_cv_and_consent(db_session):
-    """cv_download_url is populated when show_cv=True AND the candidate consented."""
+async def test_public_applicants_shows_cv_when_show_cv_and_public(db_session):
+    """cv_download_url is populated when show_cv=True AND the profile is Public, even with the
+    signup box unticked."""
     employer = make_employer()
     db_session.add(employer)
     await db_session.flush()
@@ -146,7 +151,7 @@ async def test_public_applicants_shows_cv_when_show_cv_and_consent(db_session):
     db_session.add(job)
     await db_session.flush()
 
-    _, _, cv = await _make_platform_applicant(db_session, job, cv_sharing_consent=True)
+    _, _, cv = await _make_platform_applicant(db_session, job)
 
     token_str = await _create_token(db_session, job, employer, show_cv=True)
 
@@ -157,8 +162,12 @@ async def test_public_applicants_shows_cv_when_show_cv_and_consent(db_session):
 
 
 @pytest.mark.asyncio
-async def test_public_applicants_hides_cv_when_show_cv_true_but_no_consent(db_session):
-    """show_cv=True does not override a candidate's cv_sharing_consent=False."""
+@pytest.mark.parametrize("visibility", ["APPLIED_ONLY", "PRIVATE"])
+async def test_public_applicants_hide_name_and_cv_unless_the_profile_is_public(
+    db_session, visibility
+):
+    """show_cv and disclose_names do not override the candidate's visibility: only a Public
+    profile is shown to Elevare's clients, even if they ticked the signup box."""
     employer = make_employer()
     db_session.add(employer)
     await db_session.flush()
@@ -167,14 +176,40 @@ async def test_public_applicants_hides_cv_when_show_cv_true_but_no_consent(db_se
     db_session.add(job)
     await db_session.flush()
 
-    await _make_platform_applicant(db_session, job, cv_sharing_consent=False)
+    await _make_platform_applicant(
+        db_session, job, visibility=visibility, cv_sharing_consent=True
+    )
 
-    token_str = await _create_token(db_session, job, employer, show_cv=True)
+    token_str = await _create_token(
+        db_session, job, employer, show_cv=True, disclose_names=True
+    )
 
     service = AccessTokenService(db_session)
     result = await service.get_public_applicants(token_str)
 
     assert result.applicants[0].cv_download_url is None
+    assert result.applicants[0].full_name is None
+
+
+@pytest.mark.asyncio
+async def test_public_applicants_show_the_name_of_a_public_profile(db_session):
+    """disclose_names shows the name of a Public profile, with the signup box unticked."""
+    employer = make_employer()
+    db_session.add(employer)
+    await db_session.flush()
+
+    job = make_job(employer.id)
+    db_session.add(job)
+    await db_session.flush()
+
+    candidate, _, _ = await _make_platform_applicant(db_session, job)
+
+    token_str = await _create_token(db_session, job, employer, disclose_names=True)
+
+    service = AccessTokenService(db_session)
+    result = await service.get_public_applicants(token_str)
+
+    assert result.applicants[0].full_name == f"{candidate.first_name} {candidate.last_name}"
 
 
 async def _make_external_profile(

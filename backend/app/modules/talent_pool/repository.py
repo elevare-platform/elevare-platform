@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.pagination import paginate_cursor
 from app.modules.candidates.models import CandidateProfile
+from app.modules.candidates.visibility import findable_by_employers
 from app.modules.talent_pool.enums import SourceType, TalentPoolStatus
 from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 from app.modules.users.enums import UserRole
@@ -204,18 +205,18 @@ class TalentPoolRepository:
         )
         return (await self._db.execute(stmt)).scalar_one_or_none() is not None
 
-    async def candidate_shares_cv(self, profile: TalentPoolProfiles) -> bool:
-        """Whether this is a registered candidate's row and they agreed to share their CV with
-        employers (what ``measure_matches_for_job`` requires to show them)."""
+    async def candidate_is_findable(self, profile: TalentPoolProfiles) -> bool:
+        """Whether this is a registered candidate's row and their profile is Public (what
+        ``measure_matches_for_job`` requires to show them; decision of 2026-12-13)."""
         if profile.candidate_profile_id is None:
             return False
-        return bool(
-            await self._db.scalar(
-                select(CandidateProfile.cv_sharing_consent).where(
-                    CandidateProfile.id == profile.candidate_profile_id
-                )
+        found = await self._db.scalar(
+            select(CandidateProfile.id).where(
+                CandidateProfile.id == profile.candidate_profile_id,
+                findable_by_employers(),
             )
         )
+        return found is not None
 
     async def find_interview_invite(
         self, employer_id: uuid.UUID, email: str
@@ -362,7 +363,7 @@ class TalentPoolRepository:
         ``load_for_matches`` then loads the few that are shown.
 
         Covers both sourced profiles (no candidate_profile_id) and self-registered
-        candidates. cv_sharing_consent is only checked for self-registered candidates.
+        candidates. A self-registered candidate is shown only while their profile is Public.
         Profiles whose linked candidate user has already applied are excluded. ``skills`` are
         the candidate's own when they have a profile, else the ones read from the CV (the same
         rule as ``resolve_match_display_fields``).
@@ -402,7 +403,7 @@ class TalentPoolRepository:
             .where(TalentPoolProfiles.profile_embedding.is_not(None))
             .where(still_in_pool())
             # Visibility + ownership in one expression:
-            # - Self-registered (candidate_profile_id IS NOT NULL): require cv_sharing_consent
+            # - Self-registered (candidate_profile_id IS NOT NULL): the profile is Public
             # - Sourced (candidate_profile_id IS NULL): only show if added by this employer OR an admin,
             #   AND the CV parse actually completed cleanly — a FLAGGED/FAILED/PENDING
             #   parse means low-confidence extraction, non-English, scanned/OCR, or the
@@ -415,7 +416,7 @@ class TalentPoolRepository:
                 sa.or_(
                     sa.and_(
                         TalentPoolProfiles.candidate_profile_id.is_not(None),
-                        CandidateProfile.cv_sharing_consent.is_(True),
+                        findable_by_employers(),
                     ),
                     sa.and_(
                         TalentPoolProfiles.candidate_profile_id.is_(None),
@@ -520,13 +521,13 @@ class TalentPoolRepository:
             )
             .where(still_in_pool())
             # Same visibility + ownership rule as measure_matches_for_job:
-            # - Self-registered: require cv_sharing_consent
+            # - Self-registered: the profile is Public
             # - Sourced: only added-by-this-employer or an admin, and parsed cleanly
             .where(
                 sa.or_(
                     sa.and_(
                         TalentPoolProfiles.candidate_profile_id.is_not(None),
-                        CandidateProfile.cv_sharing_consent.is_(True),
+                        findable_by_employers(),
                     ),
                     sa.and_(
                         TalentPoolProfiles.candidate_profile_id.is_(None),
