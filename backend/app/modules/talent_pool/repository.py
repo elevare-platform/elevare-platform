@@ -50,7 +50,8 @@ def _status_for_job_is(status: str, job_id: uuid.UUID):
 def still_in_pool():
     """SQL: the CV may be offered (Talent Matches, candidate search): it has not been taken out
     with "Remove from pool", and it is not an imported copy of someone who now has their own
-    account (``not_linked_to_candidate``). A registered candidate's own row always counts: it
+    account (``not_linked_to_candidate``), and it is not an older copy of the same person in the
+    same pool (``newest_copy_of_person``). A registered candidate's own row always counts: it
     cannot be removed, so an old "archived" on it must not hide them with no way back."""
     return sa.and_(
         sa.or_(
@@ -58,7 +59,77 @@ def still_in_pool():
             TalentPoolProfiles.status != TalentPoolStatus.ARCHIVED.value,
         ),
         not_linked_to_candidate(),
+        newest_copy_of_person(),
     )
+
+
+def newest_copy_of_person():
+    """SQL: the CV is not an older copy of a person whose newer CV is in the same pool.
+
+    Decision of 2026-12-13 in docs/08_DECISIONS.md (plan 16.2): Ada sent one CV for a software
+    job and another for a technical assistant job, so the pool holds her twice. Each job's
+    pipeline keeps the CV sent for it, and a company's own pool list still shows every CV it
+    added (this is not used there), but Talent Matches, Candidate Search and the new-matches
+    count show her once, with her newest CV.
+
+    The same person: the same email at the top of the CV (``contact_email``, already cleaned of
+    shared and placeholder addresses by ``dedupe.normalise_email``). The same pool: the same
+    company, the same uploader when there is no company, or Elevare's shared pool (no company,
+    added by an admin). Never across pools: a company's own upload must not hide or reveal
+    another pool's CV. Newest: added to the pool last (the email's own date is not stored). A
+    newer copy hides this one only while it is itself offered (not removed from the pool, not
+    linked to an account). A registered candidate's own row is never hidden."""
+    from sqlalchemy.orm import aliased
+
+    from app.modules.ai.models import ParsedCVSubmission
+    from app.modules.users.models import User
+
+    newer = aliased(TalentPoolProfiles, name="newer_copy")
+    newer_cv = aliased(ParsedCVSubmission, name="newer_copy_cv")
+    this_cv = aliased(ParsedCVSubmission, name="this_copy_cv")
+    this_adder = aliased(User, name="this_copy_adder")
+    newer_adder = aliased(User, name="newer_copy_adder")
+    admin = UserRole.ADMIN.value
+    same_pool = sa.or_(
+        sa.and_(
+            TalentPoolProfiles.organization_id.is_not(None),
+            newer.organization_id == TalentPoolProfiles.organization_id,
+        ),
+        sa.and_(
+            TalentPoolProfiles.organization_id.is_(None),
+            newer.organization_id.is_(None),
+            sa.or_(
+                newer.added_by == TalentPoolProfiles.added_by,
+                sa.and_(this_adder.role == admin, newer_adder.role == admin),
+            ),
+        ),
+    )
+    newer_copy = (
+        select(newer.id)
+        .select_from(this_cv)
+        .join(newer_cv, newer_cv.contact_email == this_cv.contact_email)
+        .join(newer, newer.parsed_submission_id == newer_cv.id)
+        .join(this_adder, this_adder.id == TalentPoolProfiles.added_by)
+        .join(newer_adder, newer_adder.id == newer.added_by)
+        .where(
+            this_cv.id == TalentPoolProfiles.parsed_submission_id,
+            TalentPoolProfiles.candidate_profile_id.is_(None),
+            newer.id != TalentPoolProfiles.id,
+            newer.candidate_profile_id.is_(None),
+            newer.status != TalentPoolStatus.ARCHIVED.value,
+            newer.linked_candidate_profile_id.is_(None),
+            same_pool,
+            sa.or_(
+                newer.created_at > TalentPoolProfiles.created_at,
+                sa.and_(
+                    newer.created_at == TalentPoolProfiles.created_at,
+                    newer.id > TalentPoolProfiles.id,
+                ),
+            ),
+        )
+        .correlate(TalentPoolProfiles)
+    )
+    return ~newer_copy.exists()
 
 
 def not_linked_to_candidate():

@@ -34,6 +34,7 @@ class TalentPoolProfiles(BaseModel):
         UUID(as_uuid=True),
         ForeignKey("parsed_cv_submissions.id", ondelete="CASCADE"),
         nullable=True,  # null for self-registered candidates who have no CV submission
+        index=True,  # migration p22_0056: finding the other copies of the same person
     )
     # Links self-registered candidates back to their structured profile
     # Unique — one pool entry per candidate profile, ever
