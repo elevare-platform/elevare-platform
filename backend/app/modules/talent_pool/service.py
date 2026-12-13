@@ -813,8 +813,8 @@ class TalentPoolService:
         pipeline. The CV-wide "remove from the pool" is ``set_in_pool``.
 
         Sends a shortlist notification email when the status becomes SHORTLISTED, only to a
-        candidate the company may contact: its own upload, a registered candidate who shares
-        their CV, or any for an admin. Never for Elevare's CV, whose contact goes through an introduction.
+        candidate the company may contact: its own upload, a registered candidate whose profile
+        is Public, or any for an admin. Never for Elevare's CV, whose contact goes through an introduction.
         """
         if data.status not in job_entries.PER_JOB_STATUSES:
             raise ValidationException(
@@ -823,11 +823,11 @@ class TalentPoolService:
 
         is_admin = current_user.role == UserRole.ADMIN.value
         profile = await self._repo.get_by_id(profile_id)
-        # A registered candidate is there for an employer only while they agree to share their
-        # CV, the rule Talent Matches shows them by.
-        consented = profile is not None and await self._repo.candidate_shares_cv(profile)
+        # A registered candidate is there for an employer only while their profile is Public,
+        # the rule Talent Matches shows them by.
+        findable = profile is not None and await self._repo.candidate_is_findable(profile)
         if profile is None or not (
-            consented
+            findable
             or await self._repo.visible_profile_exists(
                 profile_id, current_user.id, is_admin, current_user.organization_id
             )
@@ -850,7 +850,7 @@ class TalentPoolService:
 
         may_contact = (
             is_admin
-            or consented
+            or findable
             or owns_pool_cv(current_user, profile)
         )
         if became_shortlisted and may_contact:

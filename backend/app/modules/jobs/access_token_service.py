@@ -15,6 +15,7 @@ from app.core.exceptions import (
 from app.core.storage import get_storage_service
 from app.modules.applications.repository import ApplicationRepository
 from app.modules.applications.schema import ApplicationFilters
+from app.modules.candidates.visibility import is_findable_by_employers
 from app.modules.jobs.access_token_repository import AccessTokenRepository
 from app.modules.jobs.access_token_schema import (
     AccessTokenResponse,
@@ -197,13 +198,10 @@ class AccessTokenService:
             last = candidate.last_name or ""
             initials = f"{first[:1]}{last[:1]}".upper()
 
-            # Name gate: token-level AND per-candidate consent
+            # Name gate: token-level AND the candidate's own choice: only a Public profile
+            # may be shown to Elevare's clients (Privacy Policy; decision of 2026-12-13).
             full_name = None
-            if (
-                token.disclose_names
-                and candidate_profile
-                and candidate_profile.cv_sharing_consent
-            ):
+            if token.disclose_names and is_findable_by_employers(candidate_profile):
                 full_name = f"{first} {last}".strip()
 
             cv_snippet = None
@@ -212,16 +210,11 @@ class AccessTokenService:
                 summary = cv.submission.parsed_data.get("summary") or ""
                 cv_snippet = summary[:200] if summary else None
 
-            # CV file gate: token-level show_cv AND per-candidate consent.
-            # cv_sharing_consent is the candidate's own choice about their data —
-            # show_cv alone (an employer-side flag) must not override it.
+            # CV file gate: token-level show_cv AND a Public profile. Visibility is the
+            # candidate's own choice about their data; show_cv alone (an employer-side flag)
+            # must not override it.
             cv_download_url = None
-            if (
-                token.show_cv
-                and cv
-                and candidate_profile
-                and candidate_profile.cv_sharing_consent
-            ):
+            if token.show_cv and cv and is_findable_by_employers(candidate_profile):
                 storage_service = get_storage_service()
                 cv_download_url = await storage_service.generate_presigned_url(
                     cv.key, expires_seconds=900
@@ -288,7 +281,7 @@ class AccessTokenService:
             # External CVs: always initials-only on shared links.
             # These candidates have no relationship with Elevare and gave no consent.
             # Token-level disclosure does not override this — only platform candidates
-            # with cv_sharing_consent=True can have their name disclosed.
+            # with a Public profile can have their name disclosed.
             full_name = None
 
             summary = parsed_data.get("summary") or ""

@@ -206,7 +206,6 @@ function RegisterForm({ role, onBack }) {
         password: values.password,
         confirm_password: values.confirm_password,
         role,
-        cv_sharing_consent: values.cv_sharing_consent ?? false,
       })
       trackEvent('Auth', 'signup_completed', role)
       // Store intended destination so VerifyEmailPage can redirect there after verification.
@@ -354,21 +353,17 @@ function RegisterForm({ role, onBack }) {
           <FormMessage>{errors.confirm_password?.message}</FormMessage>
         </FormField>
 
-        {/* CV sharing consent - candidate only */}
+        {/* Who can see a candidate is their profile visibility (Public by default), as the
+            Privacy Policy says; the old consent box decided nothing once that was the rule. */}
         {role === 'CANDIDATE' && (
-          <div className="flex items-start gap-3 rounded-lg border border-border p-3 bg-surface">
-            <input
-              type="checkbox"
-              id="cv_sharing_consent"
-              {...register('cv_sharing_consent')}
-              className="mt-0.5 accent-brand-blue"
-            />
-            <label htmlFor="cv_sharing_consent" className="text-sm text-text cursor-pointer leading-snug">
-              I consent to my CV and profile being shared with potential employers through anonymised
-              shortlist links. My name will only be shown if I have given consent and the recruiter
-              has enabled name disclosure.
-            </label>
-          </div>
+          <p className="rounded-lg border border-border p-3 bg-surface text-sm text-text leading-snug">
+            Employers can find your profile. You can change who sees it at any time in your profile
+            settings. See our{' '}
+            <Link to="/privacy" className="text-brand-blue font-medium hover:underline">
+              Privacy Policy
+            </Link>
+            .
+          </p>
         )}
 
         {serverError && (

@@ -396,32 +396,21 @@ class TestJobAccessTokens:
 
 
 class TestNameDisclosure:
+    """The candidate's side of the name gate on share links is their profile visibility
+    (decision of 2026-12-13); the signup box decides nothing. End to end in
+    tests/jobs/test_access_token_service.py."""
 
-    def test_name_hidden_when_no_cv_sharing_consent(self):
-        """Token with disclose_names=True but candidate cv_sharing_consent=False → initials only."""
-        # This is a unit test of the logic, not an HTTP test
-        disclose_names = True
-        cv_sharing_consent = False
-        full_name = "Ada Okafor"
+    def test_only_a_public_profile_may_be_shown(self):
+        from app.modules.candidates.models import CandidateProfile
+        from app.modules.candidates.visibility import is_findable_by_employers
 
-        disclosed = full_name if (disclose_names and cv_sharing_consent) else None
-        assert disclosed is None
+        def profile(visibility, consent):
+            return CandidateProfile(visibility=visibility, cv_sharing_consent=consent)
 
-    def test_name_shown_when_both_flags_true(self):
-        disclose_names = True
-        cv_sharing_consent = True
-        full_name = "Ada Okafor"
-
-        disclosed = full_name if (disclose_names and cv_sharing_consent) else None
-        assert disclosed == "Ada Okafor"
-
-    def test_name_hidden_when_token_flag_false(self):
-        disclose_names = False
-        cv_sharing_consent = True
-        full_name = "Ada Okafor"
-
-        disclosed = full_name if (disclose_names and cv_sharing_consent) else None
-        assert disclosed is None
+        assert is_findable_by_employers(profile("PUBLIC", False))
+        assert not is_findable_by_employers(profile("APPLIED_ONLY", True))
+        assert not is_findable_by_employers(profile("PRIVATE", True))
+        assert not is_findable_by_employers(None)
 
     def test_external_cv_always_initials_only(self):
         """External talent pool candidates have no consent — always initials regardless of token."""

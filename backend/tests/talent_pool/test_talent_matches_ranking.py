@@ -41,10 +41,13 @@ async def matches(db_session, job, viewer, limit=20, exclude=None):
     )
 
 
-async def registered(db_session, axis, match=90, consent=True, **profile):
-    """A self-registered candidate with a pool row ``match`` close to the job on ``axis``."""
+async def registered(db_session, axis, match=90, visibility="PUBLIC", consent=False, **profile):
+    """A self-registered candidate with a pool row ``match`` close to the job on ``axis``. The
+    signup box decides nothing since 2026-12-13; the profile's visibility does."""
     person = await user(db_session, make_candidate_user)
-    candidate = await make_candidate_profile(db_session, person, cv_sharing_consent=consent, **profile)
+    candidate = await make_candidate_profile(
+        db_session, person, visibility=visibility, cv_sharing_consent=consent, **profile
+    )
     row = await make_talent_pool_profile(
         db_session,
         person.id,
@@ -132,14 +135,31 @@ async def test_who_may_be_matched_is_unchanged(db_session, axis):
     elevares = await cv(db_session, admin, axis)
     strangers = await cv(db_session, other_company, axis)
     unread = await cv(db_session, owner, axis, parse_status="failed")
-    _, consenting = await registered(db_session, axis)
-    _, private = await registered(db_session, axis, consent=False)
+    _, public = await registered(db_session, axis)  # signup box unticked
+    _, private = await registered(db_session, axis, visibility="PRIVATE", consent=True)
+    _, applied_only = await registered(db_session, axis, visibility="APPLIED_ONLY", consent=True)
     applicant, applied = await registered(db_session, axis)
 
     found = {p.id for p, _, _ in await matches(db_session, job, owner, limit=100, exclude=[applicant.id])}
 
-    assert {own.id, elevares.id, consenting.id} <= found
-    assert not {strangers.id, unread.id, private.id, applied.id} & found
+    assert {own.id, elevares.id, public.id} <= found
+    assert not {strangers.id, unread.id, private.id, applied_only.id, applied.id} & found
+
+
+async def test_candidate_search_finds_a_registered_candidate_only_while_public(db_session, axis):
+    """Decision of 2026-12-13: the profile's visibility decides, not the signup box."""
+    owner, _ = await company(db_session)
+    _, public = await registered(db_session, axis)  # signup box unticked
+    _, applied_only = await registered(db_session, axis, visibility="APPLIED_ONLY", consent=True)
+    _, private = await registered(db_session, axis, visibility="PRIVATE", consent=True)
+
+    searched = await TalentPoolRepository(db_session).find_candidates_for_search(
+        owner.id, limit=1000, organization_id=owner.organization_id
+    )
+    found = {p.id for p, _ in searched}
+
+    assert public.id in found
+    assert not {applied_only.id, private.id} & found
 
 
 async def test_a_registered_candidates_own_skills_are_used(db_session, axis):
