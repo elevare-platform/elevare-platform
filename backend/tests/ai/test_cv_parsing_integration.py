@@ -137,6 +137,44 @@ async def test_submit_cv_cache_hit_returns_completed(client, db_session, mock_re
 
 
 @pytest.mark.asyncio
+async def test_a_cached_read_of_a_flagged_cv_is_flagged_again(client, db_session):
+    """The cache holds the read, not its status: a scanned CV uploaded again used to be saved
+    as "completed" and skip review (found 2026-12-14)."""
+    import json
+
+    from app.core.dependencies import get_redis_client
+
+    cached_data = {
+        "full_name": "Ada Obi",
+        "skills": ["Excel"],
+        "usable": True,
+        "is_english": True,
+        "is_scanned": True,
+        "overall_confidence": 0.5,
+    }
+    configured_mock = AsyncMock()
+    configured_mock.get = AsyncMock(return_value=json.dumps(cached_data).encode())
+    configured_mock.setex = AsyncMock()
+
+    async def override_with_cache():
+        yield configured_mock
+
+    app.dependency_overrides[get_redis_client] = override_with_cache
+    token = await get_token(client, db_session, "ADMIN")
+
+    resp = await client.post(
+        "/api/v1/cv-parsing/submit",
+        files={"file": ("cv.pdf", make_pdf_bytes(), "application/pdf")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert resp.status_code == 201
+    submission = await db_session.get(ParsedCVSubmission, resp.json()["id"])
+    assert submission.parse_status == CVParsingStatus.FLAGGED.value
+    assert submission.flag_reasons == ["Scanned PDF — OCR used", "Low confidence extraction"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cached_data",
     [

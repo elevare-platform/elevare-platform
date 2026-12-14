@@ -13,6 +13,7 @@ from app.core.exceptions import PlanLimitReachedException
 from app.core.storage import StorageService, get_storage_service
 from app.modules.ai.cv_parsing_service import CVParsingService
 from app.modules.ai.enums import CVParsingStatus
+from app.modules.ai.schema import FlaggedCVFieldsUpdate
 from app.modules.ai.service import AnthropicCVExtractionService
 from app.modules.users.models import User
 
@@ -155,6 +156,27 @@ async def download_cv(
 ):
     """Generate a 15-minute presigned download URL for a parsed CV."""
     return await service.generate_cv_url(id, current_user)
+
+
+@router.patch("/submissions/{id}/fields", status_code=200)
+async def edit_flagged_cv_fields(
+    id: uuid.UUID,
+    data: FlaggedCVFieldsUpdate,
+    current_user: User = Depends(require_role("ADMIN")),
+    service: CVParsingService = Depends(get_cv_parsing_service),
+):
+    """Correct what was read from a flagged CV (only the fields sent). Admin only."""
+    return await service.edit_flagged_fields(id, data.model_dump(exclude_unset=True), current_user)
+
+
+@router.post("/submissions/{id}/approve", status_code=200)
+async def approve_flagged_cv(
+    id: uuid.UUID,
+    current_user: User = Depends(require_role("ADMIN")),
+    service: CVParsingService = Depends(get_cv_parsing_service),
+):
+    """Accept a flagged CV: it joins Talent Matches and Candidate Search. Admin only."""
+    return await service.approve_flagged(id, current_user)
 
 
 @router.post("/submissions/{id}/create-candidate", status_code=410)

@@ -12,8 +12,9 @@ from sqlalchemy.pool import NullPool
 import app.core.model_registry  # noqa: F401 — ensures all mappers are registered before any DB use
 from app.core.celery_app import celery
 from app.core.config import settings
+from app.core.cv_pipeline.flags import flag_reasons as cv_flag_reasons
 from app.core.cv_pipeline.layer7_llm import CV_READ_FAILED_MESSAGE, CVReadFailed
-from app.core.cv_pipeline.usability import UNREADABLE_REASON, parsed_data_is_usable
+from app.core.cv_pipeline.usability import parsed_data_is_usable
 from app.core.quality_signals import (
     CV_UNREADABLE_PARSE,
     SCORE_NOT_SAVED,
@@ -368,11 +369,16 @@ async def _run_pipeline_async(
                 llm_attempts,
             ) = await run_extraction_pipeline(file, nlp, ai_service)
 
-            flag_reasons = []
+            # The one flag rule (core/cv_pipeline/flags.py), also applied to cached reads.
+            flag_reasons = cv_flag_reasons(
+                usable=cv_result.usable,
+                is_english=lang_result.is_english,
+                is_scanned=cv_result.is_scanned,
+                confidence=cv_result.overall_confidence,
+            )
             # Nothing readable (no job, education or skill) was found. This used to
             # be saved as an ordinary completed parse that scored as a real 0.
             if not cv_result.usable:
-                flag_reasons.append(UNREADABLE_REASON)
                 report_quality_signal(
                     CV_UNREADABLE_PARSE,
                     submission_id=submission_id,
@@ -380,12 +386,6 @@ async def _run_pipeline_async(
                     english=lang_result.is_english,
                     confidence=round(cv_result.overall_confidence, 2),
                 )
-            if not lang_result.is_english:
-                flag_reasons.append("CV is not written in English")
-            if cv_result.is_scanned:
-                flag_reasons.append("Scanned PDF — OCR used")
-            if cv_result.overall_confidence < 0.6:
-                flag_reasons.append("Low confidence extraction")
 
             parse_status = (
                 CVParsingStatus.FLAGGED.value

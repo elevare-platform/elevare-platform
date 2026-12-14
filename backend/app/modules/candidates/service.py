@@ -648,18 +648,27 @@ class CandidateService:
             parsed_data = json.loads(cached) if cached else known_parsed_data
             if parsed_data:
                 logger.info("CV ALREADY PARSED")
+                # A cached read carries no status: apply the flag rule again (as a fresh read
+                # would). ``known_parsed_data`` is a completed read (approved, if it was flagged).
+                from app.core.cv_pipeline.flags import flag_reasons_for_parsed
+
+                reasons = flag_reasons_for_parsed(parsed_data) if cached else []
+                status = (
+                    CVParsingStatus.FLAGGED.value if reasons else CVParsingStatus.COMPLETED.value
+                )
                 submission = ParsedCVSubmission(
                     uploaded_by=user_id,
                     filename=filename,
                     r2_key=uploaded_key,
                     cv_text_hash=cv_text_hash,
-                    parse_status=CVParsingStatus.COMPLETED.value,
+                    parse_status=status,
                     parsed_data=parsed_data,
+                    flag_reasons=reasons or None,
                     contact_email=contact_email,
                 )
                 self._db.add(submission)
                 await self._db.flush()
-                cv.cv_parse_status = CVParsingStatus.COMPLETED.value
+                cv.cv_parse_status = status
                 cv.submission_id = submission.id
             else:
                 submission = ParsedCVSubmission(
