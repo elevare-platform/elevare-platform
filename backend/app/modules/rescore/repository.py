@@ -11,6 +11,7 @@ from app.modules.applications.models import Application
 from app.modules.candidates.models import CandidateCvs
 from app.modules.jobs.models import Job
 from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
+from app.modules.talent_pool.repository import newest_copy_on_job
 
 # Without a failure marker and without a score, a candidate is normally just waiting
 # for scoring to finish. After this long it has been forgotten (an application scored
@@ -75,6 +76,8 @@ class RescoreRepository:
                 TalentPoolProfiles.sourced_for_job_id == job_id,
                 TalentPoolProfiles.parsed_submission_id.is_not(None),
                 _needs_rescore(TalentPoolJobEntry, now),
+                # An older CV the pipeline hides behind the person's newer one is not paid for.
+                newest_copy_on_job(job_id),
             )
             .order_by(TalentPoolJobEntry.updated_at.asc(), TalentPoolProfiles.id)
         )
