@@ -132,6 +132,71 @@ def newest_copy_of_person():
     return ~newer_copy.exists()
 
 
+def newest_copy_on_job(job_id: uuid.UUID):
+    """SQL: in this job's pipeline, the CV is not an older CV of a person whose newer CV is on the
+    same job, unless the employer has already worked on the older one for this job.
+
+    Decision of 2026-12-14 in docs/08_DECISIONS.md (plan 16.2): Ada sent her March CV and then
+    her July CV for the same job. The pipeline shows July only; nothing in the data changes, so
+    if July is removed from the pool, March shows again. But if the employer shortlisted March,
+    invited her to an interview, asked for an introduction or put her on an interview list for
+    this job, March stays visible too: their work must never seem to vanish.
+
+    The same person: the same email at the top of the CV, as in ``newest_copy_of_person``. Both
+    are on the job, so the employer sees both anyway: no pool boundary is needed. Newest: added to
+    the pool last."""
+    from sqlalchemy.orm import aliased
+
+    from app.modules.ai.models import ParsedCVSubmission
+    from app.modules.interview_list.models import InterviewListEntry
+    from app.modules.interviews.models import Interview
+    from app.modules.introductions.models import IntroductionRequest
+
+    newer = aliased(TalentPoolProfiles, name="newer_on_job")
+    newer_cv = aliased(ParsedCVSubmission, name="newer_on_job_cv")
+    this_cv = aliased(ParsedCVSubmission, name="this_on_job_cv")
+    newer_copy = (
+        select(newer.id)
+        .select_from(this_cv)
+        .join(newer_cv, newer_cv.contact_email == this_cv.contact_email)
+        .join(newer, newer.parsed_submission_id == newer_cv.id)
+        .where(
+            this_cv.id == TalentPoolProfiles.parsed_submission_id,
+            TalentPoolProfiles.candidate_profile_id.is_(None),
+            newer.id != TalentPoolProfiles.id,
+            newer.sourced_for_job_id == job_id,
+            newer.candidate_profile_id.is_(None),
+            newer.status != TalentPoolStatus.ARCHIVED.value,
+            newer.linked_candidate_profile_id.is_(None),
+            sa.or_(
+                newer.created_at > TalentPoolProfiles.created_at,
+                sa.and_(
+                    newer.created_at == TalentPoolProfiles.created_at,
+                    newer.id > TalentPoolProfiles.id,
+                ),
+            ),
+        )
+        .correlate(TalentPoolProfiles)
+    )
+
+    def on_this_job(model):
+        return (
+            select(model.id)
+            .where(model.talent_pool_profile_id == TalentPoolProfiles.id, model.job_id == job_id)
+            .correlate(TalentPoolProfiles)
+            .exists()
+        )
+
+    worked_on = sa.or_(
+        TalentPoolProfiles.status.in_(_PROMOTED),
+        _status_for_job_is(TalentPoolStatus.SHORTLISTED.value, job_id),
+        on_this_job(Interview),
+        on_this_job(IntroductionRequest),
+        on_this_job(InterviewListEntry),
+    )
+    return sa.or_(~newer_copy.exists(), worked_on)
+
+
 def not_linked_to_candidate():
     """SQL: the CV is not an imported copy linked to the same person's own account. A linked copy
     is never offered to employers: the person's own row, under their own sharing choice, is.
@@ -256,6 +321,7 @@ class TalentPoolRepository:
         )
         if job_id:
             stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
+            stmt = stmt.where(newest_copy_on_job(job_id))  # as ``list`` shows the pipeline
         elif not is_admin:
             stmt = stmt.where(not_linked_to_candidate())  # as ``list`` does for the pool
         return (await self._db.execute(stmt)).scalar_one()
@@ -363,6 +429,7 @@ class TalentPoolRepository:
 
         if job_id:
             stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
+            stmt = stmt.where(newest_copy_on_job(job_id))
             entry_score = _entry_value(TalentPoolJobEntry.ai_score, job_id)
             if status:
                 stmt = stmt.where(_status_for_job_is(status, job_id))

@@ -1,25 +1,37 @@
 """Merge talent pool profiles that are the same CV in the same person's pool.
 
-Nothing is deleted. For each set of duplicates one profile is kept, everything that points at
+No profile is deleted. For each set of duplicates one profile is kept, everything that points at
 the others (introduction requests, saved candidates, interview list entries, interviews, role and
-match notifications, scoring costs) is moved onto it, and the others are ARCHIVED with a note
-saying which profile they were merged into.
+match notifications, scoring costs, per-job scores and statuses, shortlist results, "seen"
+marks) is moved onto it, and the others are ARCHIVED with a note saying which profile they were
+merged into. Where the kept profile already has the same fact (the same employer saved both, a
+score for the same job), the copy's duplicate row is dropped instead of moved.
 
-What counts as a duplicate (the same rule the upload now uses, talent_pool/dedupe.py):
+What counts as a duplicate (the same rule the upload uses, talent_pool/dedupe.py):
   * the same CV content, in the pool of the SAME person (`added_by`): never across employers,
     whose private profiles must stay private;
   * for the same job, or both with no job;
   * and a profile with no job that sits next to exactly one profile for a job, for the same CV
     (it is merged into the job's one). Two different jobs are kept apart on purpose.
+The profile kept is the one bound to an application or a candidate, then the scored one, then
+the one with most work attached, then the oldest (the CVs are the same, so the least moving).
 Sets with the old empty-text hash are skipped: every CV with no readable text used to get the
 same hash, so those are unrelated people, not copies.
 
+Only the same FILE is merged. Different CVs of the same person are never merged: the screens show
+their newest CV instead (search, and a job's pipeline unless the older one has the employer's
+work on it), with nothing changed in the data (docs/08_DECISIONS.md, 2026-12-13/14).
+
+On a job both copies were on, the kept profile keeps its own row (taking the copy's score when it
+has none, the CV being the same), and "shortlisted" on the copy wins over "new" on the kept one.
+
+Left out: a CV linked to a candidate's own account (plan 16.1: it is hidden and offered to them).
 A set is left for a person to look at (and reported) when merging it could lose something:
 two of its profiles are promoted to an application, two belong to a self-registered
 candidate, or two have an interview for the same job.
 
-It reports by default and CHANGES NOTHING. A "dry run" (the default) runs the real statements
-for each set and then rolls them back, so the counts it prints are exactly what a real run does.
+It reports by default and CHANGES NOTHING. A "dry run" (the default) runs every real statement in
+one transaction and then rolls it back, so the counts it prints are what a real run does.
 
 Run it from inside the API container, in module mode (the working directory there is /app):
 
@@ -48,6 +60,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
+from app.modules.talent_pool.job_entries import SCORE_FIELDS
 
 # Tables with a talent_pool_profile_id that moves to the kept profile as it is.
 MOVE_AS_IS = ("introduction_requests", "match_notifications", "fit_scoring_costs")
@@ -151,6 +164,7 @@ async def load(session: AsyncSession) -> tuple[list[dict], Counter]:
                 FROM talent_pool_profiles p
                 JOIN parsed_cv_submissions s ON s.id = p.parsed_submission_id
                 WHERE p.status <> 'archived' AND s.cv_text_hash IS NOT NULL
+                  AND p.linked_candidate_profile_id IS NULL
                 """
             )
         )
@@ -182,6 +196,57 @@ async def interview_conflict(session: AsyncSession, keeper_id, loser_id) -> bool
 async def _move(session: AsyncSession, sql: str, keeper_id, loser_id) -> int:
     result = await session.execute(text(sql), {"keeper": keeper_id, "loser": loser_id})
     return result.rowcount or 0
+
+
+async def _merge_job_entries(session: AsyncSession, merge: Merge, keeper_id, loser_id) -> None:
+    """Per-job scores and statuses (plan 5B), one row per (job, CV). The CVs are the same file.
+
+    On a job both are on: the kept profile keeps its own row; it is in the pipeline if either
+    was, "shortlisted" on the copy wins over "new" on the kept one, and a score the kept row
+    lacks is taken from the copy. On a job only the copy is on: the row moves as it is."""
+    merge.moved["talent_pool_job_entries (status kept from the copy)"] += await _move(
+        session,
+        """
+        UPDATE talent_pool_job_entries k
+        SET in_pipeline = k.in_pipeline OR s.in_pipeline,
+            status = CASE WHEN k.status = 'new' AND s.status = 'shortlisted'
+                          THEN 'shortlisted' ELSE k.status END
+        FROM talent_pool_job_entries s
+        WHERE k.talent_pool_profile_id = :keeper AND s.talent_pool_profile_id = :loser
+          AND k.job_id = s.job_id
+          AND ((s.in_pipeline AND NOT k.in_pipeline) OR (k.status = 'new' AND s.status = 'shortlisted'))
+        """,
+        keeper_id,
+        loser_id,
+    )
+    assign = ", ".join(f"{column} = s.{column}" for column in SCORE_FIELDS)
+    merge.moved["talent_pool_job_entries (score taken from the copy)"] += await _move(
+        session,
+        f"""
+        UPDATE talent_pool_job_entries k SET {assign}
+        FROM talent_pool_job_entries s
+        WHERE k.talent_pool_profile_id = :keeper AND s.talent_pool_profile_id = :loser
+          AND k.job_id = s.job_id AND k.ai_score IS NULL AND s.ai_score IS NOT NULL
+        """,  # noqa: S608 (column names are constants)
+        keeper_id,
+        loser_id,
+    )
+    merge.moved["talent_pool_job_entries (already on the kept profile, dropped)"] += await _move(
+        session,
+        """
+        DELETE FROM talent_pool_job_entries s WHERE s.talent_pool_profile_id = :loser AND EXISTS (
+          SELECT 1 FROM talent_pool_job_entries k
+          WHERE k.talent_pool_profile_id = :keeper AND k.job_id = s.job_id)
+        """,
+        keeper_id,
+        loser_id,
+    )
+    merge.moved["talent_pool_job_entries"] += await _move(
+        session,
+        "UPDATE talent_pool_job_entries SET talent_pool_profile_id = :keeper WHERE talent_pool_profile_id = :loser",
+        keeper_id,
+        loser_id,
+    )
 
 
 async def merge_one(session: AsyncSession, merge: Merge) -> None:
@@ -227,6 +292,48 @@ async def merge_one(session: AsyncSession, merge: Merge) -> None:
                 keeper_id,
                 loser_id,
             )
+        await _merge_job_entries(session, merge, keeper_id, loser_id)
+        # Shortlist results: one per (job, CV). "This CV was looked at for this job" is kept, so
+        # a later shortlist never pays for it again.
+        merge.moved["job_shortlist_results (already on the kept profile, dropped)"] += await _move(
+            session,
+            """
+            DELETE FROM job_shortlist_results s WHERE s.talent_pool_profile_id = :loser AND EXISTS (
+              SELECT 1 FROM job_shortlist_results k
+              WHERE k.talent_pool_profile_id = :keeper AND k.job_id = s.job_id)
+            """,
+            keeper_id,
+            loser_id,
+        )
+        merge.moved["job_shortlist_results"] += await _move(
+            session,
+            "UPDATE job_shortlist_results SET talent_pool_profile_id = :keeper WHERE talent_pool_profile_id = :loser",
+            keeper_id,
+            loser_id,
+        )
+        await _move(
+            session,
+            "UPDATE job_shortlist_results SET added_profile_id = :keeper WHERE added_profile_id = :loser",
+            keeper_id,
+            loser_id,
+        )
+        # "Seen" marks: an employer who opened the copy has seen this CV.
+        merge.moved["talent_pool_profile_views (already on the kept profile, dropped)"] += await _move(
+            session,
+            """
+            DELETE FROM talent_pool_profile_views s WHERE s.talent_pool_profile_id = :loser AND EXISTS (
+              SELECT 1 FROM talent_pool_profile_views k
+              WHERE k.talent_pool_profile_id = :keeper AND k.employer_id = s.employer_id)
+            """,
+            keeper_id,
+            loser_id,
+        )
+        merge.moved["talent_pool_profile_views"] += await _move(
+            session,
+            "UPDATE talent_pool_profile_views SET talent_pool_profile_id = :keeper WHERE talent_pool_profile_id = :loser",
+            keeper_id,
+            loser_id,
+        )
         # The kept profile takes the job if it has none and the copy did.
         if merge.keeper["sourced_for_job_id"] is None and loser["sourced_for_job_id"] is not None:
             await session.execute(
@@ -268,8 +375,11 @@ async def run(apply: bool, limit: int | None) -> int:
         print(f"{skipped_empty} profile(s) left alone: they share the old empty-text hash (unrelated CVs).")
 
     totals: Counter = Counter()
-    for merge in todo:
-        async with Session() as session:
+    # A real run commits each set on its own. A dry run does every set in ONE transaction and
+    # rolls it back at the end, so the interview check sees what earlier sets did, as in a real
+    # run.
+    async with Session() as session:
+        for merge in todo:
             if any([await interview_conflict(session, merge.keeper["id"], loser["id"]) for loser in merge.losers]):
                 merge.skip = "both already have an interview for the same job"
                 manual.append(merge)
@@ -277,11 +387,11 @@ async def run(apply: bool, limit: int | None) -> int:
             await merge_one(session, merge)
             if apply:
                 await session.commit()
-            else:
-                await session.rollback()
-        totals.update(merge.moved)
-        loser_ids = ", ".join(str(loser["id"]) for loser in merge.losers)
-        print(f"  keep {merge.keeper['id']}  merge {loser_ids}  ({merge.reason})")
+            totals.update(merge.moved)
+            loser_ids = ", ".join(str(loser["id"]) for loser in merge.losers)
+            print(f"  keep {merge.keeper['id']}  merge {loser_ids}  ({merge.reason})")
+        if not apply:
+            await session.rollback()
 
     if manual:
         print("\nFor a person to look at (nothing was changed for these):")

@@ -245,6 +245,7 @@ class AccessTokenService:
             TalentPoolJobEntry,
             TalentPoolProfiles,
         )
+        from app.modules.talent_pool.repository import newest_copy_on_job
 
         ai_repo = AIRepository(self._db)
         # Plan 5B: each CV's score for this job is on its entry for the job.
@@ -257,6 +258,8 @@ class AccessTokenService:
             )
             .where(TalentPoolProfiles.sourced_for_job_id == token.job_id)
             .where(TalentPoolJobEntry.ai_score.is_not(None))
+            # One person once, with their newest CV, as the job's pipeline shows them.
+            .where(newest_copy_on_job(token.job_id))
         )
         pool_profiles = list(tp_result.all())
 

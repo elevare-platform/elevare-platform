@@ -9,7 +9,9 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 
+from app.modules.talent_pool.models import TalentPoolJobEntry
 from app.modules.talent_pool.repository import TalentPoolRepository
 from tests.conftest import make_admin
 from tests.talent_pool.test_job_shortlist import (
@@ -116,6 +118,102 @@ async def test_a_copy_in_another_pool_never_hides_one(db_session, axis):
         {elevares.id, own.id},
         {elevares.id, own.id},
     )
+
+
+# --- a job's pipeline (decision of 2026-12-14) ---------------------------------------------------
+
+
+async def pipeline(db_session, job, viewer, ours, status=None):
+    """Which of ``ours`` the job's pipeline lists for ``viewer``."""
+    page = await TalentPoolRepository(db_session).list(
+        job_id=job.id,
+        status=status,
+        limit=100,
+        viewer_id=viewer.id,
+        viewer_org_id=viewer.organization_id,
+    )
+    return {p.id for p in page["items"]} & ours
+
+
+async def two_cvs_on_one_job(db_session, axis):
+    owner, _ = await company(db_session)
+    job = await job_of(db_session, owner, axis)
+    email = an_email()
+    march = await cv(db_session, owner, axis, email=email, job=job, created_at=MARCH)
+    july = await cv(db_session, owner, axis, email=email, job=job, created_at=JULY)
+    return owner, job, march, july
+
+
+async def test_a_jobs_pipeline_shows_only_the_newest_cv_and_changes_nothing(db_session, axis):
+    owner, job, march, july = await two_cvs_on_one_job(db_session, axis)
+
+    assert await pipeline(db_session, job, owner, {march.id, july.id}) == {july.id}
+    assert march.status != "archived"  # nothing changed: it is only not shown
+
+    # July removed from the pool: March shows again (July stays listed on the job, marked removed,
+    # as every CV removed from the pool does).
+    july.status = "archived"
+    await db_session.flush()
+    assert march.id in await pipeline(db_session, job, owner, {march.id, july.id})
+
+
+async def test_an_older_cv_the_employer_shortlisted_stays_in_the_pipeline(db_session, axis):
+    from tests.interviews.conftest import give_job_entries
+
+    owner, job, march, july = await two_cvs_on_one_job(db_session, axis)
+    await give_job_entries(db_session, march)
+    entry = (
+        await db_session.execute(
+            select(TalentPoolJobEntry).where(TalentPoolJobEntry.talent_pool_profile_id == march.id)
+        )
+    ).scalar_one()
+    entry.status = "shortlisted"
+    await db_session.flush()
+
+    assert await pipeline(db_session, job, owner, {march.id, july.id}) == {march.id, july.id}
+
+
+async def test_an_older_cv_with_an_interview_for_the_job_stays_in_the_pipeline(db_session, axis):
+    from tests.interviews.conftest import make_interview
+
+    owner, job, march, july = await two_cvs_on_one_job(db_session, axis)
+    await make_interview(db_session, job.id, march.id)
+
+    assert await pipeline(db_session, job, owner, {march.id, july.id}) == {march.id, july.id}
+
+
+async def test_cvs_for_two_jobs_each_stay_in_their_own_pipeline(db_session, axis):
+    owner, _ = await company(db_session)
+    software = await job_of(db_session, owner, axis)
+    assistant = await job_of(db_session, owner, axis)
+    email = an_email()
+    march = await cv(db_session, owner, axis, email=email, job=software, created_at=MARCH)
+    july = await cv(db_session, owner, axis, email=email, job=assistant, created_at=JULY)
+
+    assert await pipeline(db_session, software, owner, {march.id, july.id}) == {march.id}
+    assert await pipeline(db_session, assistant, owner, {march.id, july.id}) == {july.id}
+
+
+async def test_the_rescore_does_not_pay_for_the_hidden_older_cv(db_session, axis):
+    from app.modules.rescore.repository import RescoreRepository
+
+    _, job, march, july = await two_cvs_on_one_job(db_session, axis)
+    entries = (
+        await db_session.execute(
+            select(TalentPoolJobEntry).where(
+                TalentPoolJobEntry.talent_pool_profile_id.in_([march.id, july.id])
+            )
+        )
+    ).scalars().all()
+    for entry in entries:
+        entry.ai_score_failure = "provider_error"  # both would need a rescore
+    await db_session.flush()
+
+    needing = await RescoreRepository(db_session).pipeline_needing(
+        job.id, datetime.now(UTC), limit=100
+    )
+
+    assert {p.id for p in needing} & {march.id, july.id} == {july.id}
 
 
 @pytest.mark.parametrize("email", [None, "other"])
