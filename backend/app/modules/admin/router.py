@@ -522,8 +522,8 @@ async def reindex_ai(
     application_ids = (await db.execute(select(Application.id))).scalars().all()
     tp_with_job = (
         await db.execute(
-            select(TalentPoolProfiles.id, TalentPoolProfiles.sourced_for_job_id).where(
-                TalentPoolProfiles.sourced_for_job_id.is_not(None)
+            select(TalentPoolJobEntry.talent_pool_profile_id, TalentPoolJobEntry.job_id).where(
+                TalentPoolJobEntry.in_pipeline.is_(True)
             )
         )
     ).all()

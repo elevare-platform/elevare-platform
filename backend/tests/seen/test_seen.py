@@ -53,6 +53,8 @@ async def cv(db_session, added_by, created_at, **over):
     profile = TalentPoolProfiles(added_by=added_by, created_at=created_at, **fields)
     db_session.add(profile)
     await db_session.flush()
+    if profile.sourced_for_job_id:
+        await give_job_entries(db_session, profile)  # in the job's pipeline (plan 5B)
     return profile
 
 

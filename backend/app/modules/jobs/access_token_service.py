@@ -256,7 +256,7 @@ class AccessTokenService:
                 (TalentPoolJobEntry.talent_pool_profile_id == TalentPoolProfiles.id)
                 & (TalentPoolJobEntry.job_id == token.job_id),
             )
-            .where(TalentPoolProfiles.sourced_for_job_id == token.job_id)
+            .where(TalentPoolJobEntry.in_pipeline.is_(True))
             .where(TalentPoolJobEntry.ai_score.is_not(None))
             # One person once, with their newest CV, as the job's pipeline shows them.
             .where(newest_copy_on_job(token.job_id))

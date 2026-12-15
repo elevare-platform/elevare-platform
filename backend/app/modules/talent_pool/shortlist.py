@@ -178,7 +178,7 @@ async def _taken_keys(db: AsyncSession, job_id: uuid.UUID) -> set[str]:
     """The people already in this job's pipeline, or already looked at for it by a shortlist
     (except those that could not be scored, which are tried again)."""
     in_pipeline = select(TalentPoolProfiles.parsed_submission_id).where(
-        TalentPoolProfiles.sourced_for_job_id == job_id
+        job_entries.on_job(job_id)
     )
     looked_at = (
         select(TalentPoolProfiles.parsed_submission_id)
@@ -366,7 +366,7 @@ async def _person_in_pipeline(db: AsyncSession, job_id: uuid.UUID, submission) -
     found = await db.execute(
         select(TalentPoolProfiles.id)
         .join(ParsedCVSubmission, ParsedCVSubmission.id == TalentPoolProfiles.parsed_submission_id)
-        .where(TalentPoolProfiles.sourced_for_job_id == job_id, or_(*match))
+        .where(job_entries.on_job(job_id), or_(*match))
         .limit(1)
     )
     return found.scalar_one_or_none() is not None

@@ -458,6 +458,7 @@ async def _run_pipeline_async(
             try:
                 from sqlalchemy import select as _select
 
+                from app.modules.talent_pool import job_entries
                 from app.modules.talent_pool.models import TalentPoolProfiles
 
                 tp_result = await db.execute(
@@ -466,10 +467,8 @@ async def _run_pipeline_async(
                     )
                 )
                 for tp in list(tp_result.scalars().all()):
-                    if tp.sourced_for_job_id:
-                        score_talent_pool_profile_task.delay(
-                            str(tp.id), str(tp.sourced_for_job_id)
-                        )
+                    for tp_job_id in await job_entries.job_ids(db, tp.id):
+                        score_talent_pool_profile_task.delay(str(tp.id), str(tp_job_id))
                         logger.info(
                             "Pipeline complete — queued talent pool scoring for profile %s",
                             tp.id,
@@ -1933,16 +1932,18 @@ async def _generate_talent_pool_embedding_async(profile_id_str: str, rescore: bo
 
             # Re-queue scoring now that embedding exists — keyword fallback may have run first.
             # Not from the backstop: it must never start paid scores on its own.
-            if rescore and profile.sourced_for_job_id:
+            if rescore:
                 from app.modules.ai.tasks import (
                     score_talent_pool_profile_task as _score_tp,
                 )
+                from app.modules.talent_pool import job_entries
 
-                _score_tp.delay(str(profile_id), str(profile.sourced_for_job_id))
-                logger.info(
-                    "generate_talent_pool_embedding: re-queued scoring for profile %s",
-                    profile_id,
-                )
+                for pipeline_job_id in await job_entries.job_ids(db, profile.id):
+                    _score_tp.delay(str(profile_id), str(pipeline_job_id))
+                    logger.info(
+                        "generate_talent_pool_embedding: re-queued scoring for profile %s",
+                        profile_id,
+                    )
 
         except Exception:
             logger.exception(

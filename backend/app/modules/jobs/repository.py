@@ -230,20 +230,21 @@ class JobRepository:
             )
             counts = {row.job_id: row.cnt for row in counts_result}
 
-            # Single query: count talent pool profiles grouped by job_id
-            from app.modules.talent_pool.models import TalentPoolProfiles
+            # Single query: count the CVs in each job's pipeline
+            from app.modules.talent_pool.models import TalentPoolJobEntry
 
             pipeline_result = await self._db.execute(
                 select(
-                    TalentPoolProfiles.sourced_for_job_id,
-                    func.count(TalentPoolProfiles.id).label("cnt"),
+                    TalentPoolJobEntry.job_id,
+                    func.count(TalentPoolJobEntry.id).label("cnt"),
                 )
-                .where(TalentPoolProfiles.sourced_for_job_id.in_(job_ids))
-                .group_by(TalentPoolProfiles.sourced_for_job_id)
+                .where(
+                    TalentPoolJobEntry.job_id.in_(job_ids),
+                    TalentPoolJobEntry.in_pipeline.is_(True),
+                )
+                .group_by(TalentPoolJobEntry.job_id)
             )
-            pipeline_counts = {
-                row.sourced_for_job_id: row.cnt for row in pipeline_result
-            }
+            pipeline_counts = {row.job_id: row.cnt for row in pipeline_result}
 
             for job in jobs:
                 job.application_count = counts.get(job.id, 0)
