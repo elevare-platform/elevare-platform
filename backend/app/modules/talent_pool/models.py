@@ -131,8 +131,7 @@ class TalentPoolProfiles(BaseModel):
     )
 
     # No score here: a score belongs to one job and is on the CV's entry for that job
-    # (TalentPoolJobEntry, plan 5B). The old ai_* columns are still in the table, unused, until
-    # the next deploy drops them.
+    # (TalentPoolJobEntry, plan 5B).
 
     # Embedding columns — generated from parsed CV data
     profile_embedding: Mapped[list[float] | None] = mapped_column(
