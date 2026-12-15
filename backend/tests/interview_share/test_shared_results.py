@@ -232,14 +232,18 @@ async def test_the_cv_assessment_is_shown_beside_the_interview_assessment(db_ses
         what_we_offer=job.what_we_offer,
         legacy_description=job.description,
     )
-    profile.ai_score = 74
-    profile.ai_fit_summary = "Strong sales background."
-    profile.ai_strengths = ["Distributor growth"]
-    profile.ai_weaknesses = ["No FMCG"]
-    profile.ai_score_job_hash = hash_job_scoring_inputs(
-        description, job.required_skills or [], job.seniority_level
+    await give_job_entries(  # its score for the job
+        db_session,
+        profile,
+        job_id=job.id,
+        ai_score=74,
+        ai_fit_summary="Strong sales background.",
+        ai_strengths=["Distributor growth"],
+        ai_weaknesses=["No FMCG"],
+        ai_score_job_hash=hash_job_scoring_inputs(
+            description, job.required_skills or [], job.seniority_level
+        ),
     )
-    await give_job_entries(db_session, profile, job_id=job.id)  # its score for the job
     await add_to_list(db_session, employer, job, profile, **completed())
 
     [candidate] = (await results(db_session, employer, job)).candidates

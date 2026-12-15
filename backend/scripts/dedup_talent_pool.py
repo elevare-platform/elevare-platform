@@ -159,7 +159,9 @@ async def load(session: AsyncSession) -> tuple[list[dict], Counter]:
             text(
                 """
                 SELECT p.id, p.added_by, p.sourced_for_job_id, p.status, p.created_at,
-                       p.candidate_profile_id, p.promoted_application_id, p.ai_score,
+                       p.candidate_profile_id, p.promoted_application_id,
+                       (SELECT max(e.ai_score) FROM talent_pool_job_entries e
+                        WHERE e.talent_pool_profile_id = p.id) AS ai_score,
                        s.cv_text_hash
                 FROM talent_pool_profiles p
                 JOIN parsed_cv_submissions s ON s.id = p.parsed_submission_id

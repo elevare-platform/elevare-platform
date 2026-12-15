@@ -373,17 +373,15 @@ async def _person_in_pipeline(db: AsyncSession, job_id: uuid.UUID, submission) -
 
 
 async def _add_to_pipeline(
-    db: AsyncSession, profile: TalentPoolProfiles, job, fields: dict
+    db: AsyncSession, profile: TalentPoolProfiles, job
 ) -> TalentPoolProfiles:
     """Put a scored pool CV into the job's pipeline. A CV with no job joins it; a CV already
-    on another job's pipeline keeps it, and a copy is made for this job: a pool row holds one
-    job's score, so scoring it in place would overwrite the other job's. The copy re-uses what
+    on another job's pipeline keeps it, and a copy is made for this job: a pool row is in one
+    job's pipeline at a time (``sourced_for_job_id``). The copy re-uses what
     was read (no new read is paid for) and keeps the uploader, so who may open the CV does not
     change."""
     if profile.sourced_for_job_id is None:
         profile.sourced_for_job_id = job.id
-        for key, value in fields.items():
-            setattr(profile, key, value)
         await db.flush()
         return profile
 
@@ -418,7 +416,6 @@ async def _add_to_pipeline(
         embedding_source_hash=profile.embedding_source_hash,
         embedding_generated_at=profile.embedding_generated_at,
         embedding_source_updated_at=profile.embedding_source_updated_at,
-        **fields,
     )
     db.add(copy)
     await db.flush()
@@ -547,10 +544,13 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
             continue
 
         if reasoning.score >= CUTOFF:
-            added = await _add_to_pipeline(
+            added = await _add_to_pipeline(db, profile, job)
+            # Plan 5B: the CV's entry for this job (the CV itself or its copy), with its score.
+            await job_entries.mirror(db, added, added_by=started_by)
+            await job_entries.record_score(
                 db,
-                profile,
-                job,
+                added,
+                job.id,
                 {
                     "ai_score": reasoning.score,
                     "ai_strengths": reasoning.strengths,
@@ -562,8 +562,6 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
                     "ai_score_computed_at": _now(),
                 },
             )
-            # Plan 5B: the CV's entry for this job (the CV itself or its copy).
-            await job_entries.mirror(db, added, result_for_job_id=job.id, added_by=started_by)
             await _set(
                 db, result, run_id, ADDED, "added", score=reasoning.score, added_profile_id=added.id
             )

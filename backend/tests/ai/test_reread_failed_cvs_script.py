@@ -20,6 +20,7 @@ from tests.interviews.conftest import (
     make_candidate_profile,
     make_candidate_user,
     make_talent_pool_profile,
+    pool_score,
 )
 
 SINCE = datetime.now(UTC) - timedelta(days=5)
@@ -146,8 +147,18 @@ async def test_it_clears_the_parse_and_only_the_scores_made_from_it(db_session, 
         db_session,
         employer.id,
         parsed_submission_id=submission.id,
+        sourced_for_job_id=job.id,
         ai_score=80,
         ai_score_computed_at=submission.created_at - timedelta(days=30),
+        **scored,
+    )
+    pooled = await make_talent_pool_profile(
+        db_session,
+        employer.id,
+        parsed_submission_id=submission.id,
+        sourced_for_job_id=job.id,
+        ai_score=15,
+        ai_score_computed_at=datetime.now(UTC) + timedelta(minutes=1),
         **scored,
     )
     redis = AsyncMock()
@@ -159,7 +170,10 @@ async def test_it_clears_the_parse_and_only_the_scores_made_from_it(db_session, 
     assert (submission.parse_status, submission.parsed_data) == ("pending", None)
     assert (application.ai_score, application.ai_score_cv_hash) == (None, None)
     assert application.status == status
-    assert earlier.ai_score == 80  # from an earlier CV
+    # A pool CV's score is on its entry for the job (plan 5B).
+    cleared = await pool_score(db_session, pooled)
+    assert (cleared.ai_score, cleared.ai_score_cv_hash) == (None, None)
+    assert (await pool_score(db_session, earlier)).ai_score == 80  # from an earlier CV
     key = f"cv_parse:{submission.cv_text_hash}"
     redis.delete.assert_awaited_once_with(key)
     pipeline.assert_called_once_with(

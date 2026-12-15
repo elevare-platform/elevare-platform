@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
+from app.core.cv_pipeline.layer7_llm import CV_READ_FAILED_MESSAGE
 from app.core.exceptions import (
     JobNotFoundError,
     PermissionDeniedException,
@@ -120,13 +121,30 @@ def current_job_hash(job) -> str:
     )
 
 
-async def make_sourced_profile(db_session, added_by, ai_score_job_hash=None) -> TalentPoolProfiles:
+def assessment(job_hash) -> dict:
+    """A score's fields, for ``give_job_entries``, computed on a job with this hash."""
+    return {
+        "ai_score_job_hash": job_hash,
+        "ai_fit_summary": "Strong fit for the role.",
+        "ai_strengths": ["Strong Python skills"],
+        "ai_weaknesses": ["No cloud experience"],
+    }
+
+
+READABLE = {"skills": ["Python"], "full_name": "Test Candidate"}
+UNREADABLE = {"skills": [], "full_name": None, "work_history": [], "education": []}
+
+
+async def make_sourced_profile(
+    db_session, added_by, parsed_data=READABLE, parse_status=CVParsingStatus.COMPLETED.value, **sub
+) -> TalentPoolProfiles:
     """A sourced (non-self-registered) talent pool profile with a parsed CV."""
     submission = ParsedCVSubmission(
         uploaded_by=added_by,
         filename="cv.pdf",
-        parse_status=CVParsingStatus.COMPLETED.value,
-        parsed_data={"skills": ["Python"], "full_name": "Test Candidate"},
+        parse_status=parse_status,
+        parsed_data=parsed_data,
+        **sub,
     )
     db_session.add(submission)
     await db_session.flush()
@@ -136,12 +154,6 @@ async def make_sourced_profile(db_session, added_by, ai_score_job_hash=None) -> 
         added_by=added_by,
         source="other",
         status="new",
-        ai_score_job_hash=ai_score_job_hash,
-        ai_fit_summary="Strong fit for a different role entirely."
-        if ai_score_job_hash
-        else None,
-        ai_strengths=["Strong Python skills"] if ai_score_job_hash else None,
-        ai_weaknesses=["No cloud experience"] if ai_score_job_hash else None,
     )
     db_session.add(profile)
     await db_session.flush()
@@ -181,10 +193,10 @@ class TestScoreProfileAgainstJobEndpoint:
         job = make_job(employer.id, moderation_status="APPROVED")
         db_session.add(job)
         await db_session.flush()
-        profile = await make_sourced_profile(
-            db_session, added_by=employer.id, ai_score_job_hash=current_job_hash(job)
+        profile = await make_sourced_profile(db_session, added_by=employer.id)
+        await give_job_entries(
+            db_session, profile, job_id=job.id, **assessment(current_job_hash(job))
         )
-        await give_job_entries(db_session, profile, job_id=job.id)  # its score for the job
 
         resp = await client.post(
             f"/api/v1/talent-pool/{profile.id}/score",
@@ -368,10 +380,10 @@ class TestGetJobMatchesStaleness:
         db_session.add(job)
         await db_session.flush()
 
-        profile = await make_sourced_profile(
-            db_session, added_by=employer.id, ai_score_job_hash=current_job_hash(job)
+        profile = await make_sourced_profile(db_session, added_by=employer.id)
+        await give_job_entries(
+            db_session, profile, job_id=job.id, **assessment(current_job_hash(job))
         )
-        await give_job_entries(db_session, profile, job_id=job.id)  # its score for the job
 
         async def fake_top_matches(db, job_arg, employer_id, limit=20, exclude_user_ids=None):
             # find_matches_for_job (the real code path this replaces) eager-loads
@@ -400,10 +412,10 @@ class TestGetJobMatchesStaleness:
         result = await service.get_job_matches(job_id=job.id, current_user=employer)
 
         assert len(result.items) == 1
-        assert result.items[0].ai_fit_summary == profile.ai_fit_summary
+        assert result.items[0].ai_fit_summary == "Strong fit for the role."
 
     @pytest.mark.asyncio
-    async def test_ai_fit_summary_hidden_when_scored_for_a_different_job(
+    async def test_ai_fit_summary_hidden_when_the_job_changed_since_the_score(
         self, db_session, monkeypatch
     ):
         from tests.conftest import make_employer
@@ -415,10 +427,9 @@ class TestGetJobMatchesStaleness:
         db_session.add(job)
         await db_session.flush()
 
-        # Scored against some other job's inputs — hash won't match this job.
-        profile = await make_sourced_profile(
-            db_session, added_by=employer.id, ai_score_job_hash="stale-hash-from-another-job"
-        )
+        # Scored before the job was edited: the hash no longer matches.
+        profile = await make_sourced_profile(db_session, added_by=employer.id)
+        await give_job_entries(db_session, profile, job_id=job.id, **assessment("stale-hash"))
 
         async def fake_top_matches(db, job_arg, employer_id, limit=20, exclude_user_ids=None):
             # find_matches_for_job (the real code path this replaces) eager-loads
@@ -559,24 +570,42 @@ class TestWhyAProfileHasNoScore:
     """A profile that could not be scored says why, on the profile itself."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("reason", ["CV_UNREADABLE", "SCORING_FAILED"])
-    async def test_the_reason_is_returned_with_the_profile(
-        self, client, db_session, reason
+    @pytest.mark.parametrize(
+        ("cv", "reason"),
+        [
+            ({"parsed_data": UNREADABLE, "parse_status": "flagged"}, "CV_UNREADABLE"),
+            ({"parsed_data": None, "parse_status": "failed"}, "CV_UNREADABLE"),
+            # The reading service was down: the CV can be read again, so it is not unreadable.
+            (
+                {
+                    "parsed_data": None,
+                    "parse_status": "failed",
+                    "error_message": CV_READ_FAILED_MESSAGE,
+                },
+                None,
+            ),
+            ({"parsed_data": None, "parse_status": "pending"}, None),
+            ({}, None),
+        ],
+    )
+    async def test_outside_a_job_only_an_unreadable_cv_says_why(
+        self, client, db_session, cv, reason
     ):
+        """In the pool list and on the profile, read from the CV itself (plan 5B step 3)."""
         token, employer = await register_and_activate(client, db_session, "EMPLOYER")
-        profile = await make_sourced_profile(db_session, added_by=employer.id)
-        profile.ai_score_failure = reason
-        await db_session.flush()
+        profile = await make_sourced_profile(db_session, added_by=employer.id, **cv)
+        headers = {"Authorization": f"Bearer {token}"}
 
-        resp = await client.get(
-            f"/api/v1/talent-pool/{profile.id}",
-            headers={"Authorization": f"Bearer {token}"},
+        one = await client.get(f"/api/v1/talent-pool/{profile.id}", headers=headers)
+        listed = await client.get(
+            "/api/v1/talent-pool", params={"limit": 100}, headers=headers
         )
 
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["ai_score"] is None
-        assert body["ai_score_failure"] == reason
+        assert (one.status_code, listed.status_code) == (200, 200)
+        [row] = [i for i in listed.json()["items"] if i["id"] == str(profile.id)]
+        for body in (one.json(), row):
+            assert body["ai_score"] is None
+            assert body["ai_score_failure"] == reason
 
     @pytest.mark.asyncio
     async def test_the_reason_is_not_hidden_like_a_stale_assessment_is(
@@ -588,11 +617,14 @@ class TestWhyAProfileHasNoScore:
         job = make_job(employer.id, moderation_status="APPROVED")
         db_session.add(job)
         await db_session.flush()
-        profile = await make_sourced_profile(
-            db_session, added_by=employer.id, ai_score_job_hash="stale-hash"
+        profile = await make_sourced_profile(db_session, added_by=employer.id)
+        await give_job_entries(
+            db_session,
+            profile,
+            job_id=job.id,
+            ai_score_failure="SCORING_FAILED",
+            **assessment("stale-hash"),
         )
-        profile.ai_score_failure = "SCORING_FAILED"
-        await give_job_entries(db_session, profile, job_id=job.id)  # its result for the job
 
         resp = await client.get(
             f"/api/v1/talent-pool/{profile.id}",
@@ -612,11 +644,16 @@ class TestWhyAProfileHasNoScore:
         job = make_job(employer.id, moderation_status="APPROVED")
         db_session.add(job)
         await db_session.flush()
-        unreadable = await make_sourced_profile(db_session, added_by=employer.id)
-        unreadable.ai_score_failure = "CV_UNREADABLE"
-        failed_elsewhere = await make_sourced_profile(db_session, added_by=employer.id)
-        failed_elsewhere.ai_score_failure = "SCORING_FAILED"
+        other_job = make_job(employer.id, moderation_status="APPROVED")
+        db_session.add(other_job)
         await db_session.flush()
+        unreadable = await make_sourced_profile(
+            db_session, added_by=employer.id, parsed_data=UNREADABLE
+        )
+        failed_elsewhere = await make_sourced_profile(db_session, added_by=employer.id)
+        await give_job_entries(
+            db_session, failed_elsewhere, job_id=other_job.id, ai_score_failure="SCORING_FAILED"
+        )
 
         def failure(profile):
             return client.get(
@@ -638,8 +675,9 @@ class TestWhyAProfileHasNoScore:
         db_session.add(job)
         await db_session.flush()
         profile = await make_sourced_profile(db_session, added_by=employer.id)
-        profile.ai_score_failure = "SCORING_FAILED"
-        await db_session.flush()
+        await give_job_entries(
+            db_session, profile, job_id=job.id, ai_score_failure="SCORING_FAILED"
+        )
 
         resp = await client.post(
             f"/api/v1/talent-pool/{profile.id}/score",

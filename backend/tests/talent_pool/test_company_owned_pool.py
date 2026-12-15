@@ -440,7 +440,7 @@ async def test_a_shortlist_copy_for_another_job_keeps_the_company(db_session):
     profile = await cv(db_session, owner, sourced_for_job_id=first_job.id)
     await db_session.refresh(profile, ["parsed_submission"])
 
-    copy = await _add_to_pipeline(db_session, profile, second_job, {})
+    copy = await _add_to_pipeline(db_session, profile, second_job)
 
     assert copy.id != profile.id
     stored = (

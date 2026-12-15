@@ -33,6 +33,7 @@ from .test_scoring_failure import (  # noqa: F401  (task_environment is an autou
     FakeAI,
     application_case,
     assert_unscored,
+    result_of,
     talent_pool_case,
     task_environment,
     use_ai,
@@ -87,7 +88,7 @@ async def test_a_cv_still_being_read_is_waited_for_not_skipped(
     with pytest.raises(ai_tasks._ParsingInProgress):
         await runner(kind, row)()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert ai.calls == 0
     assert row.ai_score is None
     assert row.ai_score_failure is None  # not failed yet: just not ready
@@ -103,7 +104,7 @@ async def test_it_gives_up_after_the_last_try_and_says_scoring_failed(
 
     await runner(kind, row)(final_attempt=True)
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert ai.calls == 0
     assert_unscored(row, SCORING_FAILED)
 
@@ -124,7 +125,7 @@ async def test_once_the_parse_finishes_the_next_try_scores_it(
     await db_session.flush()
     await runner(kind, row)()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert ai.calls == 1
     assert row.ai_score == GOOD.score
     assert row.ai_score_failure is None
@@ -143,7 +144,7 @@ async def test_a_cv_that_could_not_be_read_at_all_still_says_so(
 
     await runner(kind, row)()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert ai.calls == 0
     assert row.ai_score_failure == "CV_UNREADABLE"
 

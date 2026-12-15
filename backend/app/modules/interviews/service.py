@@ -2701,12 +2701,10 @@ class InterviewService:
 
         Prefers the Application's score when one exists (``Application.ai_score``
         is inherently scoped to one job, so it's always trustworthy). Falls
-        back to the talent pool profile's score for sourced-only candidates
-        with no Application — but ``TalentPoolProfiles.ai_score`` is a single
-        mutable column that gets overwritten whenever that profile is scored
-        against *any* job, so it's only trusted here if ``ai_score_job_hash``
-        still matches this job's current scoring inputs; otherwise it could
-        be showing a stale score computed for a completely different job.
+        back to the pool CV's score for this job (its plan 5B entry) for
+        sourced-only candidates with no Application, trusted only while
+        ``ai_score_job_hash`` still matches the job's current scoring inputs:
+        otherwise the job was edited after the score was computed.
         """
         if application_id:
             application = await self._application_repo.get_by_id(application_id)

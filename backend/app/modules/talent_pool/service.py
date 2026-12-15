@@ -8,6 +8,7 @@ from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cv_pipeline.usability import parsed_data_is_usable
 from app.core.exceptions import (
     JobNotFoundError,
     PermissionDeniedException,
@@ -19,9 +20,10 @@ from app.core.exceptions import (
 )
 from app.core.ownership import owns_pool_cv, pool_cv_company
 from app.modules.ai.cv_parsing_service import CVParsingService
+from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.repository import AIRepository
 from app.modules.ai.scoring_outcome import CV_UNREADABLE
-from app.modules.ai.tasks import score_talent_pool_profile_task
+from app.modules.ai.tasks import _failed_parse_reason, score_talent_pool_profile_task
 from app.modules.auth.service import AuthService
 from app.modules.candidates.enums import VisibilityStatus
 from app.modules.jobs.repository import JobRepository
@@ -48,6 +50,24 @@ logger = logging.getLogger(__name__)
 # only ever browse this many of them — a visibility cap, not a storage cap.
 # Uploading past this point still works; paging/viewing past it doesn't.
 STARTER_TALENT_POOL_VISIBLE_LIMIT = 5
+
+_READ_FINISHED = frozenset(
+    {
+        CVParsingStatus.COMPLETED.value,
+        CVParsingStatus.FLAGGED.value,
+        CVParsingStatus.FAILED.value,
+    }
+)
+
+
+def _is_unreadable(submission) -> bool:
+    """Whether the CV was read and nothing usable came out. A CV still waiting to be read, or
+    one the reading service never reached (it can be tried again), is not unreadable."""
+    if submission.parse_status not in _READ_FINISHED:
+        return False
+    if parsed_data_is_usable(submission.parsed_data):
+        return False
+    return _failed_parse_reason(submission) == CV_UNREADABLE
 
 
 async def resolve_match_display_fields(
@@ -235,6 +255,10 @@ class TalentPoolService:
             submission = await self._ai_repo.get_submission_by_id(
                 profile.parsed_submission_id
             )
+            if submission and _is_unreadable(submission):
+                # About the CV, not a job: no job can score it. (A job's list then shows that
+                # job's own reason instead, ``job_entries.show_for_job``.)
+                response.ai_score_failure = CV_UNREADABLE
             if submission and submission.parsed_data:
                 data = submission.parsed_data
                 full_name = data.get("full_name") or (
@@ -671,11 +695,7 @@ class TalentPoolService:
                     job_scoring_hash(job) == entry.ai_score_job_hash
                 )
         elif job_id:
-            response.status = job_entries.status_for_job(profile, None)
-            # A failure on the CV is for its own job, except an unreadable CV: no job can
-            # score it, so that reason holds from any job.
-            if response.ai_score_failure != CV_UNREADABLE:
-                response.ai_score_failure = None
+            response.status = job_entries.status_for_job(profile, entry)
 
         if not assessment_is_current_for_job:
             response.ai_score = None

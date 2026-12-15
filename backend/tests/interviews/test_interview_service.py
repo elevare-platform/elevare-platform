@@ -754,8 +754,15 @@ async def test_resolve_cv_assessment_nulls_when_application_has_no_score(db_sess
     db_session.add(candidate_user)
     await db_session.flush()
     application = await make_application(db_session, candidate_user.id, job.id)
+    # The pool score is for this job as it is now, so only the application rule hides it.
+    from app.modules.ai.tasks import job_scoring_hash
+
     tp_profile = await make_talent_pool_profile(
-        db_session, added_by_id=employer.id, ai_score=55, ai_score_job_hash="whatever"
+        db_session,
+        added_by_id=employer.id,
+        sourced_for_job_id=job.id,
+        ai_score=55,
+        ai_score_job_hash=job_scoring_hash(job),
     )
     await make_interview(
         db_session, job.id, tp_profile.id, application_id=application.id
@@ -807,16 +814,17 @@ async def test_resolve_cv_assessment_falls_back_to_talent_pool_score_when_hash_m
         description, job.required_skills or [], job.seniority_level
     )
 
-    tp_profile = await make_talent_pool_profile(
+    tp_profile = await make_talent_pool_profile(db_session, added_by_id=employer.id)
+    await give_job_entries(  # its score for the job
         db_session,
-        added_by_id=employer.id,
+        tp_profile,
+        job_id=job.id,
         ai_score=70,
         ai_strengths=["Communication"],
         ai_weaknesses=["Depth"],
         ai_fit_summary="Solid",
         ai_score_job_hash=current_hash,
     )
-    await give_job_entries(db_session, tp_profile, job_id=job.id)  # its score for the job
     await make_interview(db_session, job.id, tp_profile.id)
 
     repo = InterviewRepository(db_session)
@@ -847,8 +855,9 @@ async def test_resolve_cv_assessment_nulls_when_hash_is_stale(db_session):
     tp_profile = await make_talent_pool_profile(
         db_session,
         added_by_id=employer.id,
+        sourced_for_job_id=job.id,
         ai_score=70,
-        ai_score_job_hash="stale-hash-from-a-different-job",
+        ai_score_job_hash="hash-from-before-the-job-was-edited",
     )
     await make_interview(db_session, job.id, tp_profile.id)
 

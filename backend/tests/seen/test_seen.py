@@ -256,11 +256,13 @@ async def shared_job(db_session):
 
 async def external_cv(db_session, employer, job, scored_at, score=70):
     profile = TalentPoolProfiles(
-        added_by=employer.id, source="other", status="new", sourced_for_job_id=job.id, ai_score=score,
-        ai_score_computed_at=scored_at, created_at=scored_at,
+        added_by=employer.id, source="other", status="new", sourced_for_job_id=job.id,
+        created_at=scored_at,
     )
     db_session.add(profile)
-    await give_job_entries(db_session, profile)  # the job's score (plan 5B)
+    await give_job_entries(
+        db_session, profile, ai_score=score, ai_score_computed_at=scored_at
+    )  # the job's score (plan 5B)
     return profile
 
 

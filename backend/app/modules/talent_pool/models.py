@@ -130,38 +130,9 @@ class TalentPoolProfiles(BaseModel):
         nullable=True,
     )
 
-    ai_score: Mapped[int | None] = mapped_column(
-        Integer,
-        nullable=True,
-    )
-    ai_strengths: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    ai_weaknesses: Mapped[dict | None] = mapped_column(
-        JSONB,
-        nullable=True,
-    )
-    ai_fit_summary: Mapped[str | None] = mapped_column(
-        Text,
-        nullable=True,
-    )
-    ai_score_job_hash: Mapped[str | None] = mapped_column(
-        String(64),
-        nullable=True,
-    )
-    ai_score_cv_hash: Mapped[str | None] = mapped_column(
-        String(64),
-        nullable=True,
-    )
-    # Why there is no score: "CV_UNREADABLE" (nothing could be read from the CV, so
-    # no scoring was attempted) or "SCORING_FAILED" (the scoring call failed and can
-    # be tried again). NULL means nothing is wrong. See ai/scoring_outcome.py.
-    ai_score_failure: Mapped[str | None] = mapped_column(
-        String(30),
-        nullable=True,
-    )
-    ai_score_computed_at: Mapped[datetime | None] = mapped_column(
-        sa.DateTime(timezone=True),
-        nullable=True,
-    )
+    # No score here: a score belongs to one job and is on the CV's entry for that job
+    # (TalentPoolJobEntry, plan 5B). The old ai_* columns are still in the table, unused, until
+    # the next deploy drops them.
 
     # Embedding columns — generated from parsed CV data
     profile_embedding: Mapped[list[float] | None] = mapped_column(
@@ -299,12 +270,9 @@ class JobShortlistResult(BaseModel):
 
 class TalentPoolJobEntry(BaseModel):
     """A pool CV on one job: that job's score and the CV's pipeline status for that job (plan
-    5B, migration p22_0053). Today a CV has one score slot and one status slot, so one job's
-    overwrote another's.
-
-    Step 2 (now): the job screens read the entries (see ``talent_pool.job_entries``); the old
-    score columns on the CV are still written for its own job, step 3 drops them. "Promoted"
-    and the CV-wide "removed from the pool" stay on the CV."""
+    5B, migration p22_0053). The only place a pool CV's score is kept (see
+    ``talent_pool.job_entries``). "Promoted" and the CV-wide "removed from the pool" stay on
+    the CV."""
 
     __tablename__ = "talent_pool_job_entries"
     __table_args__ = (
@@ -339,7 +307,9 @@ class TalentPoolJobEntry(BaseModel):
         default=TalentPoolStatus.NEW.value,
         server_default=TalentPoolStatus.NEW.value,
     )
-    # The job's score: same meaning as the columns of the same name on TalentPoolProfiles.
+    # The job's score. ``ai_score_failure`` is why there is none: "CV_UNREADABLE" (nothing could
+    # be read, so no scoring was attempted) or "SCORING_FAILED" (the call failed and can be
+    # tried again); NULL means nothing is wrong. See ai/scoring_outcome.py.
     ai_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ai_strengths: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     ai_weaknesses: Mapped[dict | None] = mapped_column(JSONB, nullable=True)

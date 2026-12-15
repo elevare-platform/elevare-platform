@@ -19,12 +19,14 @@ from app.modules.ai.models import FitScoringCost, ParsedCVSubmission
 from app.modules.ai.schema import FitReasoningResult
 from app.modules.ai.scoring_outcome import CV_UNREADABLE, SCORING_FAILED, ScoringFailed
 from app.modules.candidates.models import CandidateCvs
+from app.modules.talent_pool.models import TalentPoolProfiles
 from tests.conftest import make_employer, make_job
 from tests.interviews.conftest import (
     make_application,
     make_candidate_profile,
     make_candidate_user,
     make_talent_pool_profile,
+    pool_score,
 )
 
 NULL_JOB = {"company": None, "title": None, "description": None, "is_current": False}
@@ -177,6 +179,15 @@ async def cost_rows(db_session, **ids):
     )
 
 
+async def result_of(db_session, row):
+    """What holds the candidate's score, read fresh: the application itself, or a pool CV's
+    entry for the job it is on (plan 5B)."""
+    if isinstance(row, TalentPoolProfiles):
+        return await pool_score(db_session, row)
+    await db_session.refresh(row)
+    return row
+
+
 def assert_unscored(row, reason):
     assert row.ai_score is None
     assert row.ai_fit_summary is None
@@ -200,7 +211,7 @@ async def test_an_unreadable_cv_is_not_scored_and_says_why(
     await run()
 
     assert ai.calls == 0  # no model call, so no cost
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert_unscored(row, CV_UNREADABLE)
 
 
@@ -217,7 +228,7 @@ async def test_a_cv_that_failed_to_parse_at_all_says_it_is_unreadable(
     await run()
 
     assert ai.calls == 0
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert_unscored(row, CV_UNREADABLE)
 
 
@@ -239,7 +250,7 @@ async def test_an_unreadable_cv_replaces_a_fake_zero_left_by_the_old_behaviour(
 
     await run()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert_unscored(row, CV_UNREADABLE)
 
 
@@ -260,7 +271,7 @@ async def test_an_unreadable_cv_never_overwrites_a_real_score(
 
     await run()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert (row.ai_score, row.ai_fit_summary) == (64, "A solid fit.")
     assert row.ai_score_failure is None
 
@@ -280,7 +291,7 @@ async def test_a_failed_call_leaves_no_score_no_hash_and_says_why(
         await run()
 
     assert ai.calls == 2  # tried, then once more
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert_unscored(row, SCORING_FAILED)
     assert row.ai_score_computed_at is None
 
@@ -310,7 +321,7 @@ async def test_a_second_try_that_works_is_saved_and_clears_the_failure(
     await run()
 
     assert ai.calls == 2
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert (row.ai_score, row.ai_fit_summary) == (72, "A strong fit for the role.")
     assert row.ai_score_failure is None
     assert row.ai_score_job_hash and row.ai_score_cv_hash
@@ -330,7 +341,7 @@ async def test_a_failed_row_is_tried_again_not_skipped_as_already_scored(
     await run()  # the next trigger: not blocked by the cache
 
     assert ai.calls == 1
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert row.ai_score == 72
     assert row.ai_score_failure is None
 
@@ -353,7 +364,7 @@ async def test_a_failed_call_never_overwrites_a_real_score(
     with pytest.raises(ScoringFailed):
         await run()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert (row.ai_score, row.ai_fit_summary) == (64, "A solid fit.")
     assert row.ai_score_failure is None
 
@@ -377,7 +388,7 @@ async def test_a_genuine_zero_with_a_summary_is_a_real_score_and_is_cached(
     use_ai(monkeypatch, FakeAI(poor_fit))
     await run()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert row.ai_score == 0
     assert row.ai_fit_summary
     assert row.ai_score_failure is None

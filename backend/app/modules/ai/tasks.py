@@ -150,9 +150,7 @@ async def _save_unscored(db, repo, row, reason: str, *, job_id=None) -> None:
     ``_save_pool_unscored``.
     """
     if isinstance(row, TalentPoolProfiles):
-        recorded = await _save_pool_unscored(
-            db, repo, row, reason, job_id or row.sourced_for_job_id
-        )
+        recorded = await _save_pool_unscored(db, row, reason, job_id or row.sourced_for_job_id)
     else:
         fields = failure_fields(row, reason)
         if fields:
@@ -171,25 +169,19 @@ async def _save_unscored(db, repo, row, reason: str, *, job_id=None) -> None:
     await db.commit()
 
 
-async def _save_pool_unscored(db, repo, row, reason: str, job_id) -> bool:
-    """Plan 5B: a pool CV's failure for a job goes to its entry for that job, and to the CV's
-    own score columns only when that job is the one the CV is on (or there is no job). Whether
-    anything was recorded."""
+async def _save_pool_unscored(db, row, reason: str, job_id) -> bool:
+    """Plan 5B: a pool CV's failure for a job goes to its entry for that job. With no job there
+    is nothing it failed to be scored for, so nothing is recorded. Whether anything was."""
     from app.modules.talent_pool import job_entries
 
-    recorded = False
-    if job_id is None or job_id == row.sourced_for_job_id:
-        fields = failure_fields(row, reason)
-        if fields:
-            await repo.update(row.id, fields)
-            recorded = True
-    if job_id is not None:
-        entry = await job_entries.get_or_make(db, row, job_id)
-        fields = failure_fields(entry, reason)
-        if fields:
-            await job_entries.record_score(db, row, job_id, fields)
-            recorded = True
-    return recorded
+    if job_id is None:
+        return False
+    entry = await job_entries.get_or_make(db, row, job_id)
+    fields = failure_fields(entry, reason)
+    if not fields:
+        return False
+    await job_entries.record_score(db, row, job_id, fields)
+    return True
 
 
 async def _scoring_room(db, job) -> int | None:
@@ -1230,11 +1222,7 @@ async def _score_talent_pool_profile_async(
                 "ai_score_failure": None,
                 "ai_score_computed_at": datetime.now(UTC),
             }
-            # Plan 5B: the score is this job's, on the CV's entry for it. The CV's own columns
-            # hold only the score for the job it is on (kept until step 3), so a score for
-            # another job no longer overwrites it.
-            if job.id == talent_pool.sourced_for_job_id:
-                await talent_pool_repo.update(profile_id, score_fields)
+            # Plan 5B: the score is this job's, on the CV's entry for it.
             await job_entries.record_score(db, talent_pool, job.id, score_fields)
 
             await db.commit()

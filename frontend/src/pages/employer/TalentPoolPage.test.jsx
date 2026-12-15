@@ -225,13 +225,15 @@ describe('TalentPoolPage, profiles with no score', () => {
     mockApi()
   })
 
-  it('says why in the pipeline view, and keeps "Unscored" for a profile that is simply waiting', async () => {
+  it('shows no score and no score figures with no job chosen, only why a CV could not be read', async () => {
     render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
     await screen.findByText('Unreadable Una')
 
     expect(screen.getByText('Could not read CV')).toHaveAttribute('title', expect.stringMatching(/Nothing could be read/))
-    expect(screen.getByText('Scoring unavailable')).toBeInTheDocument()
-    expect(screen.getAllByText('Unscored')).toHaveLength(1)
+    expect(screen.queryByText('Unscored')).not.toBeInTheDocument()
+    expect(screen.getByText('Total profiles')).toBeInTheDocument()
+    expect(screen.queryByText('Scored')).not.toBeInTheDocument()
+    expect(screen.queryByText('Avg. match score')).not.toBeInTheDocument()
   })
 
   it('says why in the job view, in the score badge', async () => {
@@ -243,6 +245,7 @@ describe('TalentPoolPage, profiles with no score', () => {
     expect(screen.getByText('Could not read CV')).toBeInTheDocument()
     expect(screen.getByText('Scoring unavailable')).toBeInTheDocument()
     expect(screen.getByText('Not yet scored')).toBeInTheDocument()
+    expect(screen.getByText('Avg. match score')).toBeInTheDocument()
   })
 })
 
