@@ -99,20 +99,13 @@ class RescoreService:
                 job_id, now
             ) + await self._repo.count_pipeline(job_id, now)
 
-        plan = await self._plan(candidates)
-        # The job's entries are what "needs a rescore" is read from, so everything queued is
-        # marked there too: a second press must not queue (and pay for) the same CV again.
-        await self._mirror_pool_rows(
-            job_id,
-            [row for _, row in plan["scoring"]] + [row for _, row, _ in plan["reparse"]],
-        )
+        plan = await self._plan(job_id, candidates)
         await self._db.commit()
         started = self._start(plan)
         # Rows that could not be queued say so, rather than sitting as "waiting".
         if plan["queue_failed"]:
             for _, row in plan["queue_failed"]:
-                row.ai_score_failure = SCORING_FAILED
-            await self._mirror_pool_rows(job_id, [row for _, row in plan["queue_failed"]])
+                await self._set_score(job_id, row, {"ai_score_failure": SCORING_FAILED})
             await self._db.commit()
 
         done = len(plan["scoring"]) + len(plan["reparse"]) - len(plan["queue_failed"])
@@ -147,7 +140,7 @@ class RescoreService:
             )
         return (kind, row)
 
-    async def _plan(self, candidates) -> dict:
+    async def _plan(self, job_id: uuid.UUID, candidates) -> dict:
         """Decide what to do for each candidate and put the rows back to "not scored
         yet" (this is only staged in the session; the caller commits, then starts the
         work, so a worker never sees a half-done change)."""
@@ -184,7 +177,7 @@ class RescoreService:
                 and parsed_data_is_usable(submission.parsed_data)
             )
             if readable:
-                self._reset(row)
+                await self._set_score(job_id, row, reset_fields())
                 plan["scoring"].append((kind, row))
                 continue
 
@@ -196,22 +189,21 @@ class RescoreService:
             if not already_reparsing:
                 self._clear_parse(submission)
                 plan["submissions"][submission.id] = submission
-            self._reset(row)
+            await self._set_score(job_id, row, reset_fields())
             plan["reparse"].append((kind, row, submission.id))
         return plan
 
-    async def _mirror_pool_rows(self, job_id: uuid.UUID, rows) -> None:
-        """Plan 5B: a pool CV's score change for this job also goes to its entry for it."""
+    async def _set_score(self, job_id: uuid.UUID, row, fields: dict) -> None:
+        """Set score fields for this job: on the application, or on a pool CV's entry for the
+        job (plan 5B). "Needs a rescore" is read from the same place, so a CV just queued is
+        not queued (and paid for) again by a second press."""
         from app.modules.talent_pool import job_entries
         from app.modules.talent_pool.models import TalentPoolProfiles
 
-        for row in rows:
-            if isinstance(row, TalentPoolProfiles):
-                await job_entries.mirror(self._db, row, result_for_job_id=job_id)
-
-    @staticmethod
-    def _reset(row) -> None:
-        for field, value in reset_fields().items():
+        if isinstance(row, TalentPoolProfiles):
+            await job_entries.record_score(self._db, row, job_id, fields)
+            return
+        for field, value in fields.items():
             setattr(row, field, value)
 
     @staticmethod

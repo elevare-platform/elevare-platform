@@ -32,13 +32,37 @@ async def _make_pool(db_session, spec, employer=None):
         row = TalentPoolProfiles(
             added_by=employer.id,
             sourced_for_job_id=job.id,
-            ai_score=score,
             created_at=now - timedelta(days=age_days),
         )
         db_session.add(row)
         rows[key] = row
-    await give_job_entries(db_session, *rows.values())  # the job's scores (plan 5B)
+        await give_job_entries(db_session, row, ai_score=score)  # its score for the job
     return employer, job, rows
+
+
+async def test_without_a_job_the_pool_shows_no_score_and_is_newest_first(client, db_session):
+    """A score belongs to a job: the list with no job chosen ignores score order and minimum
+    score (user, 2026-12-15)."""
+    token, employer = await register_and_activate(client, db_session, "EMPLOYER")
+    _, _, rows = await _make_pool(
+        db_session,
+        [("old_best", 90, 10), ("newest", 30, 1), ("mid", None, 5)],
+        employer=employer,
+    )
+    mine = {str(row.id) for row in rows.values()}
+
+    resp = await client.get(
+        "/api/v1/talent-pool",
+        params={"sort": "score", "min_score": 80, "limit": 100},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert resp.status_code == 200
+    items = [item for item in resp.json()["items"] if item["id"] in mine]
+    assert [item["id"] for item in items] == [
+        str(rows[k].id) for k in ("newest", "mid", "old_best")
+    ]
+    assert all(item["ai_score"] is None for item in items)
 
 
 async def test_list_by_score_returns_every_row_once_in_order(db_session):

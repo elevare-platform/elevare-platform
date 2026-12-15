@@ -38,6 +38,7 @@ from tests.interviews.conftest import (
     make_candidate_profile,
     make_candidate_user,
     make_talent_pool_profile,
+    pool_score,
 )
 
 COMPLETED = CVParsingStatus.COMPLETED.value
@@ -234,7 +235,7 @@ async def test_a_file_shared_by_several_candidates_is_read_once(db_session, queu
 
     assert result.reparsing == 3
     assert queued.pipeline.call_count == 1
-    assert all(is_reset(row) for row in (first, second, pooled))
+    assert all(is_reset(row) for row in (first, second, await pool_score(db_session, pooled)))
 
 
 @pytest.mark.asyncio
@@ -246,7 +247,7 @@ async def test_a_pipeline_profile_is_rescored_against_the_job(db_session, queued
 
     assert result.scoring == 1
     queued.pool.assert_called_once_with(str(profile.id), str(job.id))
-    assert is_reset(profile)
+    assert is_reset(await pool_score(db_session, profile))
 
     # Pressed again before the worker got to it: not queued (or paid for) a second time.
     again = await RescoreService(db_session).rescore(employer, job.id, RescoreRequest())
@@ -285,7 +286,7 @@ async def test_a_real_score_is_never_touched(db_session, queued):
     assert (result.scoring, result.reparsing, result.remaining) == (0, 0, 0)
     queued.application.assert_not_called()
     assert scored.ai_score == 72 and scored.ai_score_job_hash == "job-hash"
-    assert pooled.ai_score == 72
+    assert (await pool_score(db_session, pooled)).ai_score == 72
 
 
 @pytest.mark.asyncio

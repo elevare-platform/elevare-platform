@@ -20,6 +20,7 @@ from tests.ai.test_scoring_failure import (  # noqa: F401  (task_environment is 
     READABLE,
     FakeAI,
     assert_unscored,
+    result_of,
     task_environment,
     use_ai,
 )
@@ -83,7 +84,7 @@ async def test_a_starter_company_gets_no_scoring_and_the_row_says_the_plan_limit
     await run()
 
     assert ai.calls == 0  # no model call, so no cost
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert_unscored(row, PLAN_LIMIT)
 
 
@@ -115,7 +116,7 @@ async def test_a_professional_company_with_no_room_left_is_refused_for_new_candi
     await run()
 
     assert ai.calls == 0
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert_unscored(row, PLAN_LIMIT)
 
 
@@ -136,7 +137,7 @@ async def test_a_professional_company_with_room_left_is_scored_normally(
     await run()
 
     assert ai.calls == 1
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert row.ai_score == 72
     assert row.ai_score_failure is None
 
@@ -160,7 +161,7 @@ async def test_a_candidate_already_scored_this_month_can_be_scored_again_at_the_
     await run()
 
     assert ai.calls == 1
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert row.ai_score == 72
 
 
@@ -176,7 +177,7 @@ async def test_nothing_is_limited_while_plan_gating_is_off(db_session, monkeypat
     await run()
 
     assert ai.calls == 1
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert row.ai_score == 72
 
 
@@ -209,6 +210,6 @@ async def test_a_real_score_is_never_replaced_by_a_plan_limit_marker(db_session,
 
     await run()
 
-    await db_session.refresh(row)
+    row = await result_of(db_session, row)
     assert row.ai_score == 81
     assert row.ai_score_failure is None

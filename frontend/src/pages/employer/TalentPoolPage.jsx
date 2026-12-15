@@ -684,23 +684,18 @@ function PipelineRow({ profile, isAdmin, onPromote, onInPoolChange, onSeen }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:contents">
-        {/* Unscored indicator: says why when it could not be read or scored */}
-        {profile.ai_score == null && (
-          profile.ai_score_failure ? (
-            <span
-              title={scoreFailureHelp(profile.ai_score_failure) ?? undefined}
-              className={cn(
-                'text-xs px-2 py-0.5 rounded-full border',
-                matchScoreBand(null, profile.ai_score_failure).className
-              )}
-            >
-              {matchScoreBand(null, profile.ai_score_failure).label}
-            </span>
-          ) : (
-            <span className="text-xs text-text-muted bg-surface-muted px-2 py-0.5 rounded-full border border-border">
-              Unscored
-            </span>
-          )
+        {/* A score belongs to a job, so this list shows none; only a CV that could not be read
+            says so. */}
+        {profile.ai_score_failure && (
+          <span
+            title={scoreFailureHelp(profile.ai_score_failure) ?? undefined}
+            className={cn(
+              'text-xs px-2 py-0.5 rounded-full border',
+              matchScoreBand(null, profile.ai_score_failure).className
+            )}
+          >
+            {matchScoreBand(null, profile.ai_score_failure).label}
+          </span>
         )}
 
         {/* In the pool a CV's status is "removed" or a promotion step; new / shortlisted /
@@ -817,7 +812,8 @@ function PromoteModal({ profileId, onClose, onDone }) {
 
 // ─── Stats Bar ────────────────────────────────────────────────────────────────
 
-function StatsBar({ profiles }) {
+// The score figures are shown only for a job's pipeline: a score belongs to a job.
+function StatsBar({ profiles, hasJob }) {
   const total = profiles.length
   const scored = profiles.filter(p => p.ai_score != null).length
   const shortlisted = profiles.filter(p => p.status === 'shortlisted').length
@@ -829,10 +825,10 @@ function StatsBar({ profiles }) {
     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
       {[
         { label: 'Total profiles', value: total, icon: Users, color: 'text-brand-blue' },
-        { label: 'Scored', value: scored, icon: BarChart3, color: 'text-green-600' },
+        hasJob && { label: 'Scored', value: scored, icon: BarChart3, color: 'text-green-600' },
         { label: 'Shortlisted', value: shortlisted, icon: Star, color: 'text-amber-600' },
-        { label: 'Avg. match score', value: avgScore != null ? `${avgScore}` : ' - ', icon: Brain, color: 'text-purple-600' },
-      ].map(({ label, value, icon: Icon, color }) => (
+        hasJob && { label: 'Avg. match score', value: avgScore != null ? `${avgScore}` : ' - ', icon: Brain, color: 'text-purple-600' },
+      ].filter(Boolean).map(({ label, value, icon: Icon, color }) => (
         <div key={label} className="rounded-xl border border-border bg-white px-4 py-3 flex items-center gap-3">
           <div className={cn('w-8 h-8 rounded-lg bg-current/10 flex items-center justify-center flex-shrink-0', color.replace('text-', 'bg-').replace('600', '100').replace('blue', 'blue/10'))}>
             <Icon size={16} className={color} />
@@ -1073,7 +1069,7 @@ export default function TalentPoolPage() {
           )}
 
           {/* Stats */}
-          {profiles.length > 0 && <StatsBar profiles={profiles} />}
+          {profiles.length > 0 && <StatsBar profiles={profiles} hasJob={mode === 'job'} />}
 
           {/* Filters + search */}
           <div className="flex flex-wrap items-center gap-2">

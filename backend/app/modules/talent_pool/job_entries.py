@@ -1,13 +1,11 @@
 """Plan 5B: a pool CV's score and pipeline status for each job, in ``talent_pool_job_entries``.
 
-Step 2 (now): the entries are what the job screens read. A CV's per-job status (new /
-shortlisted / archived) lives only on its entry; the CV's own ``status`` column is the CV-wide
-"in the pool" / "removed from the pool" (archived) switch, plus promoted_pending / promoted.
-
-The CV's old score columns are still written for the job it is on (``sourced_for_job_id``),
-so a rollback to step 1 keeps working; step 3 drops them. A score for any other job (Talent
-Matches "score this profile") goes only to that job's entry, made with ``in_pipeline`` false
-so the CV does not appear in that job's pipeline.
+The entries are the only place a pool CV's score is kept (step 3): a score always belongs to one
+job, so a CV seen outside a job shows none. A CV's per-job status (new / shortlisted / archived)
+lives only on its entry too; the CV's own ``status`` column is the CV-wide "in the pool" /
+"removed from the pool" (archived) switch, plus promoted_pending / promoted. A score for a job
+the CV is not on (Talent Matches "score this profile") is an entry with ``in_pipeline`` false, so
+the CV does not appear in that job's pipeline.
 
 Membership is still ``sourced_for_job_id``: a CV is in a job's pipeline when it is on that job,
 and its entry there has ``in_pipeline`` true.
@@ -16,6 +14,7 @@ and its entry there has ``in_pipeline`` true.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -44,62 +43,28 @@ SCORE_FIELDS = (
 _CONSTRAINT = "uq_talent_pool_job_entries_job_profile"
 
 
-async def _score_is_for(
-    db: AsyncSession,
-    profile: TalentPoolProfiles,
-    job_id: uuid.UUID,
-    result_for_job_id: uuid.UUID | None,
-) -> bool:
-    """Whether the score columns on ``profile`` are its score for ``job_id``.
-
-    A stored hash always decides: a failed scoring leaves an earlier real score in place,
-    which may be another job's. With no hash, the columns hold a failure (or nothing) and are
-    this job's only when the caller just stored that result for this job."""
-    if result_for_job_id is not None and result_for_job_id != job_id:
-        return False
-    if profile.ai_score_job_hash is None:
-        return result_for_job_id == job_id
-    from app.modules.ai.tasks import job_scoring_hash
-    from app.modules.jobs.models import Job
-
-    job = await db.get(Job, job_id)
-    return job is not None and job_scoring_hash(job) == profile.ai_score_job_hash
-
-
 async def mirror(
-    db: AsyncSession,
-    profile: TalentPoolProfiles,
-    *,
-    result_for_job_id: uuid.UUID | None = None,
-    added_by: uuid.UUID | None = None,
+    db: AsyncSession, profile: TalentPoolProfiles, *, added_by: uuid.UUID | None = None
 ) -> None:
     """The CV is on the job in ``sourced_for_job_id``: make sure it has an entry there that
-    is in the pipeline, and copy the CV's score columns to it when they are that job's score.
-    Does nothing for a CV on no job. Does not commit: call it before the commit of the write
-    it follows.
+    is in the pipeline. Does nothing for a CV on no job. Does not commit: call it before the
+    commit of the write it follows.
 
-    A new entry starts as "new"; an existing entry keeps its status (the status belongs to
-    the entry now, not to the CV).
-
-    ``result_for_job_id``: the job a score or a scoring failure was just stored for.
+    A new entry starts as "new" and unscored; an existing one keeps its status and score.
     ``added_by``: who put the CV on the job, kept only when the entry is made.
     """
     job_id = profile.sourced_for_job_id
     if job_id is None:
         return
-    values: dict = {"in_pipeline": True}
-    if await _score_is_for(db, profile, job_id, result_for_job_id):
-        values.update({field: getattr(profile, field) for field in SCORE_FIELDS})
-
     stmt = insert(TalentPoolJobEntry).values(
         id=uuid.uuid4(),
         job_id=job_id,
         talent_pool_profile_id=profile.id,
         added_by=added_by,
-        **values,
+        in_pipeline=True,
     )
     stmt = stmt.on_conflict_do_update(
-        constraint=_CONSTRAINT, set_={**values, "updated_at": func.now()}
+        constraint=_CONSTRAINT, set_={"in_pipeline": True, "updated_at": func.now()}
     )
     await db.execute(stmt)
 
@@ -158,7 +123,7 @@ def status_for_job(profile: TalentPoolProfiles, entry: TalentPoolJobEntry | None
 
 
 def show_for_job(response, profile: TalentPoolProfiles, entry: TalentPoolJobEntry | None):
-    """Put the job's status and score on a profile response, in place of the CV's own."""
+    """Put the job's status and score on a profile response (a CV has no score of its own)."""
     response.status = status_for_job(profile, entry)
     for field in SHOWN_SCORE_FIELDS:
         setattr(response, field, getattr(entry, field) if entry is not None else None)
@@ -189,12 +154,15 @@ async def get_or_make(
 async def record_score(
     db: AsyncSession, profile: TalentPoolProfiles, job_id: uuid.UUID, fields: dict
 ) -> None:
-    """Store a scoring result (a score, or a failure from ``failure_fields``) for the job on
-    the CV's entry for it. An empty ``fields`` (a failure that keeps a real score) changes
-    nothing. Does not commit."""
+    """Store a scoring result (a score, a failure from ``failure_fields``, or ``reset_fields``)
+    for the job on the CV's entry for it. An empty ``fields`` (a failure that keeps a real
+    score) changes nothing. Does not commit."""
     if not fields:
         return
     entry = await get_or_make(db, profile, job_id)
     for field, value in fields.items():
         setattr(entry, field, value)
+    # Always, even when no value changes: a rescore finds forgotten CVs by this date, so one
+    # just put back in the queue must not be picked (and paid for) a second time.
+    entry.updated_at = datetime.now(UTC)
     await db.flush()

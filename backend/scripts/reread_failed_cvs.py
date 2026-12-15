@@ -47,7 +47,7 @@ from app.modules.ai.models import ParsedCVSubmission
 from app.modules.ai.scoring_outcome import has_real_score, reset_fields
 from app.modules.applications.models import Application
 from app.modules.candidates.models import CandidateCvs
-from app.modules.talent_pool.models import TalentPoolProfiles
+from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 
 # Rough upper figures from the 2026-12-03 import, for the estimate only.
 READ_COST_USD = 0.01
@@ -114,21 +114,24 @@ async def find(session: AsyncSession, since: datetime) -> tuple[list[Item], int]
 
 
 async def _dependent_rows(session: AsyncSession, submission: ParsedCVSubmission) -> list:
-    """Applications and pool profiles on this CV with no score, or one made from this parse.
+    """Applications and pool CVs' per-job entries (plan 5B) on this CV with no score, or one made from this parse.
     A score older than the parse came from an earlier CV and is left alone."""
     applications = await session.execute(
         select(Application)
         .join(CandidateCvs, CandidateCvs.id == Application.cv_id)
         .where(CandidateCvs.submission_id == submission.id)
     )
-    profiles = await session.execute(
-        select(TalentPoolProfiles).where(
-            TalentPoolProfiles.parsed_submission_id == submission.id
+    entries = await session.execute(
+        select(TalentPoolJobEntry)
+        .join(
+            TalentPoolProfiles,
+            TalentPoolProfiles.id == TalentPoolJobEntry.talent_pool_profile_id,
         )
+        .where(TalentPoolProfiles.parsed_submission_id == submission.id)
     )
     return [
         row
-        for row in [*applications.scalars(), *profiles.scalars()]
+        for row in [*applications.scalars(), *entries.scalars()]
         if not has_real_score(row)
         or (row.ai_score_computed_at and row.ai_score_computed_at >= submission.created_at)
     ]

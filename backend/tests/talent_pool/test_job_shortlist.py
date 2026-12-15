@@ -42,6 +42,7 @@ from tests.interviews.conftest import (
     make_candidate_profile,
     make_candidate_user,
     make_talent_pool_profile,
+    pool_score,
 )
 from tests.talent_pool.test_cv_dedupe import pool
 
@@ -308,11 +309,14 @@ async def test_65_and_above_join_the_pipeline_and_the_rest_are_only_recorded(db_
     run = await run_all(db_session, job, owner)
 
     assert (run.status, run.total, run.added, run.below_cutoff) == ("completed", 3, 2, 1)
-    in_pipeline = {p.id: p.ai_score for p in await pipeline(db_session, job)}
+    in_pipeline = {
+        p.id: (await pool_score(db_session, p)).ai_score for p in await pipeline(db_session, job)
+    }
     assert in_pipeline == {strong.id: 88, edge.id: 65}  # joined in place: they had no job
     assert await outcome_of(db_session, job, weak) == "below_cutoff"
     await db_session.refresh(weak)
-    assert weak.sourced_for_job_id is None and weak.ai_score is None
+    assert weak.sourced_for_job_id is None
+    assert await pool_score(db_session, weak, job.id) is None
 
 
 async def test_a_cv_on_another_jobs_pipeline_is_copied_and_that_job_keeps_its_score(
@@ -328,7 +332,13 @@ async def test_a_cv_on_another_jobs_pipeline_is_copied_and_that_job_keeps_its_sc
 
     assert run.added == 1
     [copy] = await pipeline(db_session, job)
-    assert copy.id != there.id and copy.ai_score == 81 and copy.added_by == owner.id
+    assert copy.id != there.id and copy.added_by == owner.id
+    copy_entry = await pool_score(db_session, copy)
+    assert (copy_entry.ai_score, copy_entry.added_by, copy_entry.in_pipeline) == (
+        81,
+        owner.id,
+        True,
+    )
     copied = await db_session.get(ParsedCVSubmission, copy.parsed_submission_id)
     original = await db_session.get(ParsedCVSubmission, there.parsed_submission_id)
     assert copied.id != original.id
@@ -336,7 +346,8 @@ async def test_a_cv_on_another_jobs_pipeline_is_copied_and_that_job_keeps_its_sc
     # Not an upload: it must not use the company's monthly upload allowance.
     assert copied.uploaded_by is None
     await db_session.refresh(there)
-    assert (there.sourced_for_job_id, there.ai_score) == (other_job.id, 40)
+    assert there.sourced_for_job_id == other_job.id
+    assert (await pool_score(db_session, there)).ai_score == 40
 
 
 async def test_someone_who_applied_is_skipped_without_paying(db_session, axis, scores):

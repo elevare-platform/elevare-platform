@@ -501,13 +501,7 @@ async def reindex_ai(
             ai_score_cv_hash=None,
         )
     )
-    await db.execute(
-        update(TalentPoolProfiles).values(
-            ai_score_job_hash=None,
-            ai_score_cv_hash=None,
-        )
-    )
-    # Plan 5B: the per-job entries are kept the same as the columns above.
+    # A pool CV's scores are per job (plan 5B).
     await db.execute(
         update(TalentPoolJobEntry).values(
             ai_score_job_hash=None,

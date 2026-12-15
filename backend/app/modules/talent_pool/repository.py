@@ -407,13 +407,14 @@ class TalentPoolRepository:
         """Return paginated talent pool profiles with optional filters.
 
         Non-admins only see their company's uploads or entries added by admins.
-        When ``job_id`` is provided, results are ordered by ai_score descending.
+        When ``job_id`` is provided, results are ordered by score for that job, best first.
         ``unseen_since`` (the viewer's baseline) keeps only the CVs added after it that the
         viewer has not opened.
 
         With ``job_id`` (a job's pipeline, plan 5B), ``status``, ``min_score`` and the score
         order are the CV's for THAT job (its ``talent_pool_job_entries`` row); without one
-        (the pool), ``status`` is the CV-wide one and the score columns are the CV's.
+        (the pool), ``status`` is the CV-wide one, the order is newest first, and ``min_score``
+        and ``sort="score"`` do nothing: a score belongs to a job (user, 2026-12-15).
         """
 
         stmt = self._visible_to(select(TalentPoolProfiles), viewer_id, is_admin, viewer_org_id)
@@ -449,11 +450,7 @@ class TalentPoolRepository:
             stmt = stmt.where(not_linked_to_candidate())
         if status:
             stmt = stmt.where(TalentPoolProfiles.status == status)
-        if min_score is not None:
-            stmt = stmt.where(TalentPoolProfiles.ai_score >= min_score)
-        return await paginate_cursor(
-            stmt, self._db, cursor, limit, sort_column="ai_score" if use_score else None
-        )
+        return await paginate_cursor(stmt, self._db, cursor, limit)
 
     async def update(
         self, profile_id: uuid.UUID, data: dict

@@ -6,7 +6,6 @@ job's entry, outside its pipeline; "Remove from pool" is the CV-wide archive. Th
 runs for real with the model faked."""
 
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -26,7 +25,6 @@ from app.modules.talent_pool.models import TalentPoolJobEntry
 from app.modules.talent_pool.repository import TalentPoolRepository
 from app.modules.talent_pool.schema import TalentPoolStatusUpdateRequest
 from app.modules.talent_pool.service import TalentPoolService
-from scripts.backfill_pool_job_entries import backfill
 from tests.ai.test_scoring_failure import (  # noqa: F401  (task_environment is an autouse fixture)
     FAILED,
     GOOD,
@@ -115,8 +113,7 @@ async def test_a_score_for_the_cvs_own_job_goes_to_its_entry(db_session, monkeyp
     [entry] = await entries(db_session, profile)
     assert entry.job_id == profile.sourced_for_job_id and entry.in_pipeline
     assert (entry.ai_score, entry.ai_fit_summary) == (72, "A strong fit for the role.")
-    assert entry.ai_score_job_hash == profile.ai_score_job_hash and entry.status == "new"
-    assert profile.ai_score == 72  # the CV's own columns still follow its own job
+    assert entry.ai_score_job_hash and entry.status == "new"
 
 
 @pytest.mark.asyncio
@@ -143,8 +140,6 @@ async def test_a_score_for_another_job_goes_only_to_that_jobs_entry(db_session, 
     # Talent Matches "score this profile" against a job the CV is not on.
     await ai_tasks._score_talent_pool_profile_async(str(profile.id), str(other_job.id))
 
-    await db_session.refresh(profile)
-    assert profile.ai_score is None  # no longer overwrites the CV's own job's slot
     by_job = {entry.job_id: entry for entry in await entries(db_session, profile)}
     assert by_job[profile.sourced_for_job_id].ai_score is None  # its own job got nothing
     other = by_job[other_job.id]
@@ -156,20 +151,21 @@ async def test_a_score_for_another_job_goes_only_to_that_jobs_entry(db_session, 
 
 
 @pytest.mark.asyncio
-async def test_a_failure_for_another_job_leaves_the_cvs_own_columns(db_session, monkeypatch):
+async def test_a_failure_for_another_job_leaves_its_own_jobs_score(db_session, monkeypatch):
     from app.modules.ai import tasks as ai_tasks
 
-    profile, _, _ = await talent_pool_case(db_session, READABLE, ai_score=60)
-    profile.ai_fit_summary = "For its own job"
+    profile, _, _ = await talent_pool_case(
+        db_session, READABLE, ai_score=60, ai_fit_summary="For its own job"
+    )
     _, other_job = await a_job(db_session, **OTHER_ROLE)
     use_ai(monkeypatch, FakeAI(FAILED, FAILED))
 
     with pytest.raises(ScoringFailed):
         await ai_tasks._score_talent_pool_profile_async(str(profile.id), str(other_job.id))
 
-    await db_session.refresh(profile)
-    assert profile.ai_score == 60 and profile.ai_score_failure is None
-    [other] = [e for e in await entries(db_session, profile) if e.job_id == other_job.id]
+    by_job = {entry.job_id: entry for entry in await entries(db_session, profile)}
+    own, other = by_job[profile.sourced_for_job_id], by_job[other_job.id]
+    assert own.ai_score == 60 and own.ai_score_failure is None
     assert other.ai_score_failure == SCORING_FAILED and not other.in_pipeline
 
 
@@ -187,42 +183,36 @@ async def test_a_cv_on_no_job_has_no_entry(db_session):
 
 
 @pytest.mark.asyncio
-async def test_a_failure_that_keeps_another_jobs_real_score_does_not_copy_it(db_session):
-    employer, own_job = await a_job(db_session)
-    _, other_job = await a_job(db_session, employer, **OTHER_ROLE)
-    profile = await make_talent_pool_profile(
-        db_session,
-        employer.id,
-        sourced_for_job_id=own_job.id,
-        ai_score=88,
-        ai_fit_summary="For the other job",
-        ai_score_job_hash=job_scoring_hash(other_job),
-        ai_score_failure=SCORING_FAILED,
-    )
-
-    # Scoring it for its own job failed; the failure kept the other job's real score.
-    await job_entries.mirror(db_session, profile, result_for_job_id=own_job.id)
-
-    [entry] = await entries(db_session, profile)
-    assert entry.ai_score is None and entry.ai_fit_summary is None
-
-
-@pytest.mark.asyncio
-async def test_putting_a_cv_on_a_job_again_keeps_its_status_and_who_added_it(db_session):
+async def test_putting_a_cv_on_a_job_again_keeps_its_score_status_and_who_added_it(db_session):
     employer, job = await a_job(db_session)
     profile = await on_job(db_session, employer, job)
     [entry] = await entries(db_session, profile)
-    entry.status, entry.in_pipeline = "shortlisted", False
+    entry.status, entry.in_pipeline, entry.ai_score = "shortlisted", False, 70
     await db_session.flush()
 
     await job_entries.mirror(db_session, profile, added_by=None)
 
     [entry] = await entries(db_session, profile)
-    assert (entry.status, entry.added_by, entry.in_pipeline) == (
+    assert (entry.status, entry.added_by, entry.in_pipeline, entry.ai_score) == (
         "shortlisted",
         employer.id,
         True,
+        70,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_shortlisted_cv_not_scored_yet_shows_its_status_on_its_own_page(db_session):
+    """It used to show "new" there, while the pipeline list said "shortlisted"."""
+    employer, job = await a_job(db_session)
+    profile = await on_job(db_session, employer, job)
+    [entry] = await entries(db_session, profile)
+    entry.status = "shortlisted"
+    await db_session.flush()
+
+    shown = await service(db_session).get_profile(profile.id, employer, job.id)
+
+    assert (shown.status, shown.ai_score) == ("shortlisted", None)
 
 
 # Status for one job (the security fix of 2026-12-11)
@@ -368,8 +358,8 @@ async def test_a_promoted_cv_stays_in_the_pool(db_session):
 @pytest.mark.asyncio
 async def test_the_pipeline_filters_and_sorts_by_the_jobs_entry(db_session):
     employer, job = await a_job(db_session)
-    high = await on_job(db_session, employer, job, ai_score=10)
-    low = await on_job(db_session, employer, job, ai_score=95)
+    high = await on_job(db_session, employer, job)
+    low = await on_job(db_session, employer, job)
     for profile, score, state in ((high, 90, "shortlisted"), (low, 50, "new")):
         [entry] = await entries(db_session, profile)
         entry.ai_score, entry.status = score, state
@@ -414,17 +404,14 @@ async def test_one_profile_view_shows_the_score_for_the_job_it_is_opened_from(db
 
 @pytest.mark.asyncio
 async def test_a_cv_whose_only_score_is_for_another_job_counts_as_unscored(db_session):
-    """The 142 CVs the copy script left without a score for their own job."""
     employer, job = await a_job(db_session)
     _, other_job = await a_job(db_session, employer, **OTHER_ROLE)
-    profile = await on_job(
+    profile = await on_job(db_session, employer, job)
+    await job_entries.record_score(
         db_session,
-        employer,
-        job,
-        parsed_submission_id=None,
-        ai_score=70,
-        ai_fit_summary="For the other job",
-        ai_score_job_hash=job_scoring_hash(other_job),
+        profile,
+        other_job.id,
+        {"ai_score": 70, "ai_fit_summary": "For the other job"},
     )
     # Needs a CV to be rescored.
     from tests.ai.test_scoring_failure import _submission
@@ -437,47 +424,3 @@ async def test_a_cv_whose_only_score_is_for_another_job_counts_as_unscored(db_se
     assert profile.id in {p.id for p in unscored}
     later = datetime.now(UTC) + timedelta(hours=2)  # past the "stuck" wait
     assert await RescoreRepository(db_session).count_pipeline(job.id, later) == 1
-
-
-# The copy script
-
-
-@pytest.mark.asyncio
-async def test_the_copy_script_copies_only_scores_for_the_cvs_own_job(db_session):
-    employer, job = await a_job(db_session)
-    _, other_job = await a_job(db_session, employer, **OTHER_ROLE)
-    own = await make_talent_pool_profile(
-        db_session,
-        employer.id,
-        with_entry=False,  # from before the table
-        sourced_for_job_id=job.id,
-        status="shortlisted",
-        ai_score=80,
-        ai_score_job_hash=job_scoring_hash(job),
-    )
-    stale = await make_talent_pool_profile(
-        db_session,
-        employer.id,
-        with_entry=False,
-        sourced_for_job_id=job.id,
-        ai_score=41,
-        ai_score_job_hash=job_scoring_hash(other_job),
-    )
-    no_job = await make_talent_pool_profile(db_session, employer.id, ai_score=50)
-    # The script detaches what it loads, so keep plain ids.
-    own, stale, no_job = (SimpleNamespace(id=p.id) for p in (own, stale, no_job))
-    await db_session.commit()
-
-    dry = await backfill(db_session, apply=False)
-    assert await entries(db_session, own) == []  # the dry run changes nothing
-    counts = await backfill(db_session, apply=True)
-    again = await backfill(db_session, apply=True)
-
-    [own_entry] = await entries(db_session, own)
-    [stale_entry] = await entries(db_session, stale)
-    assert (own_entry.ai_score, own_entry.status) == (80, "shortlisted")
-    assert (stale_entry.ai_score, stale_entry.status) == (None, "new")
-    assert await entries(db_session, no_job) == []
-    assert dry["made"] == counts["made"] >= 2
-    assert counts["with_score"] >= 1 and counts["score_for_another_job"] >= 1
-    assert again["made"] == 0  # safe to run again
