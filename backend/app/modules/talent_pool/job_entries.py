@@ -7,8 +7,9 @@ lives only on its entry too; the CV's own ``status`` column is the CV-wide "in t
 the CV is not on (Talent Matches "score this profile") is an entry with ``in_pipeline`` false, so
 the CV does not appear in that job's pipeline.
 
-Membership is still ``sourced_for_job_id``: a CV is in a job's pipeline when it is on that job,
-and its entry there has ``in_pipeline`` true.
+A CV is in a job's pipeline when its entry there has ``in_pipeline`` true (``on_job``, plan 16.5).
+Every reader asks the entries. ``sourced_for_job_id`` on the CV is the job it was first added for;
+the writers still keep the two the same, one job per CV, until plan 16.5 step 2.
 """
 
 from __future__ import annotations
@@ -41,6 +42,34 @@ SCORE_FIELDS = (
     "ai_score_computed_at",
 )
 _CONSTRAINT = "uq_talent_pool_job_entries_job_profile"
+
+
+def on_job(job_id: uuid.UUID, cv=TalentPoolProfiles):
+    """SQL: the CV is in this job's pipeline. ``cv``: the CV table, or an alias of it, in the
+    query this goes in."""
+    return (
+        select(TalentPoolJobEntry.id)
+        .where(
+            TalentPoolJobEntry.talent_pool_profile_id == cv.id,
+            TalentPoolJobEntry.job_id == job_id,
+            TalentPoolJobEntry.in_pipeline.is_(True),
+        )
+        .correlate(cv)
+        .exists()
+    )
+
+
+async def job_ids(db: AsyncSession, profile_id: uuid.UUID) -> list[uuid.UUID]:
+    """The jobs whose pipeline the CV is in, the first one it joined first."""
+    result = await db.execute(
+        select(TalentPoolJobEntry.job_id)
+        .where(
+            TalentPoolJobEntry.talent_pool_profile_id == profile_id,
+            TalentPoolJobEntry.in_pipeline.is_(True),
+        )
+        .order_by(TalentPoolJobEntry.created_at, TalentPoolJobEntry.id)
+    )
+    return list(result.scalars().all())
 
 
 async def mirror(

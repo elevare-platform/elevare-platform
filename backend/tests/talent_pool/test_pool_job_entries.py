@@ -19,6 +19,7 @@ from app.core.exceptions import (
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.scoring_outcome import SCORING_FAILED, ScoringFailed
 from app.modules.ai.tasks import job_scoring_hash
+from app.modules.jobs.repository import JobRepository
 from app.modules.rescore.repository import RescoreRepository
 from app.modules.talent_pool import job_entries
 from app.modules.talent_pool.models import TalentPoolJobEntry
@@ -383,6 +384,39 @@ async def test_the_pipeline_filters_and_sorts_by_the_jobs_entry(db_session):
     )
     shown = {item.id: (item.status, item.ai_score) for item in listed["items"]}
     assert shown == {high.id: ("shortlisted", 90), low.id: ("new", 50)}
+
+
+@pytest.mark.asyncio
+async def test_a_cv_is_in_the_pipeline_of_every_job_its_entries_say(db_session):
+    """Plan 16.5: the entries decide, not ``sourced_for_job_id``. A score for a job the CV is
+    not on does not put it in that job's pipeline."""
+    from tests.ai.test_scoring_failure import _submission
+
+    employer, first = await a_job(db_session)
+    _, second = await a_job(db_session, employer)
+    _, only_scored = await a_job(db_session, employer)
+    profile = await on_job(db_session, employer, first)
+    submission = await _submission(db_session, READABLE, CVParsingStatus.COMPLETED.value)
+    profile.parsed_submission_id = submission.id
+    entry = await job_entries.get_or_make(db_session, profile, second.id)
+    entry.in_pipeline = True
+    await job_entries.record_score(db_session, profile, only_scored.id, {"ai_score": 40})
+    await db_session.flush()
+    repo, rescore = TalentPoolRepository(db_session), RescoreRepository(db_session)
+    long_ago, later = (datetime.now(UTC) + timedelta(hours=h) for h in (-2, 2))
+
+    for job, there in ((first, True), (second, True), (only_scored, False)):
+        page = await repo.list(job_id=job.id, viewer_id=employer.id)
+        assert [p.id for p in page["items"]] == ([profile.id] if there else [])
+        assert await repo.count_unseen(employer.id, False, long_ago, job.id) == there
+        assert len(await repo.list_unscored_for_job(job.id)) == there
+        assert await rescore.count_pipeline(job.id, later) == there
+        found = await rescore.get_pipeline_profile(job.id, profile.id)
+        assert (found is not None) == there
+    assert set(await job_entries.job_ids(db_session, profile.id)) == {first.id, second.id}
+
+    jobs = (await JobRepository(db_session).list_by_employer(employer.id))["items"]
+    assert {j.id: j.pipeline_count for j in jobs} == {first.id: 1, second.id: 1, only_scored.id: 0}
 
 
 @pytest.mark.asyncio

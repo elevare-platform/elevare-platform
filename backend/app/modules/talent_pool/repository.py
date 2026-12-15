@@ -13,6 +13,7 @@ from app.core.pagination import paginate_cursor
 from app.modules.candidates.models import CandidateProfile
 from app.modules.candidates.visibility import findable_by_employers
 from app.modules.talent_pool.enums import SourceType, TalentPoolStatus
+from app.modules.talent_pool.job_entries import on_job
 from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 from app.modules.users.enums import UserRole
 
@@ -164,7 +165,7 @@ def newest_copy_on_job(job_id: uuid.UUID):
             this_cv.id == TalentPoolProfiles.parsed_submission_id,
             TalentPoolProfiles.candidate_profile_id.is_(None),
             newer.id != TalentPoolProfiles.id,
-            newer.sourced_for_job_id == job_id,
+            on_job(job_id, newer),
             newer.candidate_profile_id.is_(None),
             newer.status != TalentPoolStatus.ARCHIVED.value,
             newer.linked_candidate_profile_id.is_(None),
@@ -308,7 +309,7 @@ class TalentPoolRepository:
         viewer_org_id: uuid.UUID | None = None,
     ) -> int:
         """How many CVs the viewer can see that were added after their baseline and not opened;
-        only those sourced for ``job_id`` when it is given (the job's Pipeline tab)."""
+        only those in ``job_id``'s pipeline when it is given (the job's Pipeline tab)."""
         stmt = self._only_unseen(
             self._visible_to(
                 select(func.count()).select_from(TalentPoolProfiles),
@@ -320,7 +321,7 @@ class TalentPoolRepository:
             baseline,
         )
         if job_id:
-            stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
+            stmt = stmt.where(on_job(job_id))
             stmt = stmt.where(newest_copy_on_job(job_id))  # as ``list`` shows the pipeline
         elif not is_admin:
             stmt = stmt.where(not_linked_to_candidate())  # as ``list`` does for the pool
@@ -429,7 +430,7 @@ class TalentPoolRepository:
         use_score = (sort or ("score" if job_id else "newest")) == "score"
 
         if job_id:
-            stmt = stmt.where(TalentPoolProfiles.sourced_for_job_id == job_id)
+            stmt = stmt.where(on_job(job_id))
             stmt = stmt.where(newest_copy_on_job(job_id))
             entry_score = _entry_value(TalentPoolJobEntry.ai_score, job_id)
             if status:
@@ -466,7 +467,7 @@ class TalentPoolRepository:
         return profile
 
     async def list_unscored_for_job(self, job_id: uuid.UUID):
-        """Return the CVs in this job's pipeline (sourced for it) with no score yet.
+        """Return the CVs in this job's pipeline with no score yet.
 
         CVs with no job are NOT included any more: they are the whole shared pool, and are
         brought into a job by the shortlist (``shortlist.py``), which ranks first and scores
@@ -475,7 +476,7 @@ class TalentPoolRepository:
         stmt = (
             select(TalentPoolProfiles)
             .where(TalentPoolProfiles.parsed_submission_id.is_not(None))
-            .where(TalentPoolProfiles.sourced_for_job_id == job_id)
+            .where(on_job(job_id))
             # Its score for THIS job (plan 5B): a score it got for another job does not count.
             .where(_entry_value(TalentPoolJobEntry.ai_score, job_id).is_(None))
         )

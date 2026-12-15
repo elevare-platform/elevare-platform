@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.ai.models import ParsedCVSubmission
 from app.modules.talent_pool.dedupe import normalise_email
+from app.modules.talent_pool.job_entries import on_job
 from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.users.enums import AccountStatus, UserRole
 from app.modules.users.models import User
@@ -140,7 +141,7 @@ def _same_person_applied(job_id: uuid.UUID):
         )
         .where(
             TalentPoolProfiles.candidate_profile_id.is_(None),
-            TalentPoolProfiles.sourced_for_job_id == job_id,
+            on_job(job_id),
             User.role == UserRole.CANDIDATE.value,
         )
     )

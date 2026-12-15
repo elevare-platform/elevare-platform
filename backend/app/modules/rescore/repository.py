@@ -10,6 +10,7 @@ from app.modules.ai.models import ParsedCVSubmission
 from app.modules.applications.models import Application
 from app.modules.candidates.models import CandidateCvs
 from app.modules.jobs.models import Job
+from app.modules.talent_pool.job_entries import on_job
 from app.modules.talent_pool.models import TalentPoolJobEntry, TalentPoolProfiles
 from app.modules.talent_pool.repository import newest_copy_on_job
 
@@ -73,7 +74,7 @@ class RescoreRepository:
                 ),
             )
             .where(
-                TalentPoolProfiles.sourced_for_job_id == job_id,
+                TalentPoolJobEntry.in_pipeline.is_(True),
                 TalentPoolProfiles.parsed_submission_id.is_not(None),
                 _needs_rescore(TalentPoolJobEntry, now),
                 # An older CV the pipeline hides behind the person's newer one is not paid for.
@@ -120,11 +121,10 @@ class RescoreRepository:
     async def get_pipeline_profile(
         self, job_id: uuid.UUID, profile_id: uuid.UUID
     ) -> TalentPoolProfiles | None:
-        """The pipeline profile, only if it was sourced for this job."""
+        """The pipeline profile, only if it is in this job's pipeline."""
         result = await self._db.execute(
             select(TalentPoolProfiles).where(
-                TalentPoolProfiles.id == profile_id,
-                TalentPoolProfiles.sourced_for_job_id == job_id,
+                TalentPoolProfiles.id == profile_id, on_job(job_id)
             )
         )
         return result.scalar_one_or_none()

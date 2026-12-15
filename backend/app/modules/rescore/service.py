@@ -101,7 +101,7 @@ class RescoreService:
 
         plan = await self._plan(job_id, candidates)
         await self._db.commit()
-        started = self._start(plan)
+        started = self._start(job_id, plan)
         # Rows that could not be queued say so, rather than sitting as "waiting".
         if plan["queue_failed"]:
             for _, row in plan["queue_failed"]:
@@ -216,7 +216,7 @@ class RescoreService:
         submission.flag_reasons = None
         submission.error_message = None
 
-    def _start(self, plan: dict) -> dict:
+    def _start(self, job_id: uuid.UUID, plan: dict) -> dict:
         """Queue the work, after the changes are saved."""
         from app.modules.ai.tasks import (
             run_full_pipeline_task,
@@ -230,9 +230,7 @@ class RescoreService:
                 if kind == "application":
                     score_application_task.delay(str(row.id))
                 else:
-                    score_talent_pool_profile_task.delay(
-                        str(row.id), str(row.sourced_for_job_id)
-                    )
+                    score_talent_pool_profile_task.delay(str(row.id), str(job_id))
                 scoring += 1
             except Exception:
                 logger.error("rescore: could not queue scoring for %s", row.id, exc_info=True)
