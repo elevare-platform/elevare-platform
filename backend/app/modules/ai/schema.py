@@ -3,9 +3,9 @@
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.modules.ai.enums import (
     CVParsingStatus,
@@ -42,12 +42,19 @@ class SubmissionResponse(BaseModel):
     llm_data: dict | None = None
     flag_reasons: list[str] | None = None
     created_at: datetime
+    # The talent pool CV made from this upload (None when the upload made none, e.g. a CV read on
+    # the CV Parser page only), and whether it was taken out of the pool ("Remove from pool").
+    talent_pool_profile_id: uuid.UUID | None = None
+    removed_from_pool: bool = False
+    # A candidate's own CV (attached to their account): an admin does not edit or approve it.
+    candidate_owned: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
     @classmethod
-    def from_submission(cls, submission) -> "SubmissionResponse":
+    def from_submission(cls, submission, review: "SubmissionReviewInfo | None" = None) -> "SubmissionResponse":
         """Build a SubmissionResponse from an ORM ParsedCVSubmission instance."""
+        review = review or SubmissionReviewInfo()
         return cls(
             id=submission.id,
             uploaded_by_email=(
@@ -60,7 +67,35 @@ class SubmissionResponse(BaseModel):
             llm_data=submission.llm_data,
             flag_reasons=submission.flag_reasons,
             created_at=submission.created_at,
+            talent_pool_profile_id=review.talent_pool_profile_id,
+            removed_from_pool=review.removed_from_pool,
+            candidate_owned=review.candidate_owned,
         )
+
+
+@dataclass
+class SubmissionReviewInfo:
+    """What the review screen needs to know about an upload beyond the row itself."""
+
+    talent_pool_profile_id: uuid.UUID | None = None
+    removed_from_pool: bool = False
+    candidate_owned: bool = False
+
+
+class FlaggedCVFieldsUpdate(BaseModel):
+    """An admin's corrections to what was read from a flagged CV. Only the fields sent change;
+    sending null clears a field. Email is not here: it is how the same person is recognised."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str | None = Field(default=None, max_length=200)
+    current_title: str | None = Field(default=None, max_length=200)
+    seniority_level: str | None = Field(default=None, max_length=50)
+    years_experience: int | None = Field(default=None, ge=0, le=70)
+    location: str | None = Field(default=None, max_length=200)
+    phone: str | None = Field(default=None, max_length=50)
+    skills: list[Annotated[str, Field(max_length=100)]] | None = Field(default=None, max_length=100)
+    summary: str | None = Field(default=None, max_length=5000)
 
 
 @dataclass

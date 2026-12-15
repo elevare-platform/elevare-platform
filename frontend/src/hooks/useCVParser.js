@@ -54,6 +54,16 @@ export function useCVParser() {
   const createCandidate = (id) =>
     request(() => api.post(`/api/v1/cv-parsing/submissions/${id}/create-candidate`).then((r) => r.data))
 
+  // Reviewing a flagged CV (admins): correct what was read, approve it, or take it out of the pool.
+  const editFlaggedFields = (id, fields) =>
+    api.patch(`/api/v1/cv-parsing/submissions/${id}/fields`, fields).then((r) => r.data)
+
+  const approveFlagged = (id) =>
+    api.post(`/api/v1/cv-parsing/submissions/${id}/approve`).then((r) => r.data)
+
+  const removeFromPool = (profileId) =>
+    api.post(`/api/v1/talent-pool/${profileId}/remove-from-pool`).then((r) => r.data)
+
   const getMonthlyCosts = () =>
     request(() => api.get('/api/v1/cv-parsing/costs').then((r) => r.data))
 
@@ -67,6 +77,9 @@ export function useCVParser() {
     pollSubmission,
     downloadCV,
     createCandidate,
+    editFlaggedFields,
+    approveFlagged,
+    removeFromPool,
     getMonthlyCosts,
   }
 }

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.cost_trend import build_flat_series
+from app.core.cv_pipeline.flags import flag_reasons_for_parsed
 from app.core.cv_pipeline.layer1_extraction import extract_text_from_pdf
 from app.core.cv_pipeline.usability import parsed_data_is_usable
 from app.core.exceptions import PermissionDeniedException
@@ -34,6 +35,23 @@ from app.modules.users.repository import UserRepository
 logger = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+
+
+def _clean_field(key: str, value):
+    """An admin's value for a CV field, tidied: text trimmed (blank means none), skills
+    trimmed with blanks and repeats (any case) dropped, in the order typed."""
+    if key == "skills":
+        skills: list[str] = []
+        seen: set[str] = set()
+        for skill in value or []:
+            skill = skill.strip()
+            if skill and skill.lower() not in seen:
+                seen.add(skill.lower())
+                skills.append(skill)
+        return skills
+    if isinstance(value, str):
+        return value.strip() or None
+    return value
 
 
 def compute_cv_hash(text: str | None, file: bytes) -> str:
@@ -166,14 +184,18 @@ class CVParsingService:
             existing_with_r2 = await self._repo.get_with_r2_key_by_hash(cv_text_hash)
             r2_key = existing_with_r2.r2_key if existing_with_r2 else None
 
+            # The cache holds the read, not its status: apply the flag rule again, or a CV
+            # flagged the first time would skip review when uploaded again.
+            reasons = flag_reasons_for_parsed(parsed_data)
             submission = await self._repo.submit_cv_for_parsing(
                 filename,
                 uploaded_by.id,
                 cv_text_hash,
-                CVParsingStatus.COMPLETED.value,
+                CVParsingStatus.FLAGGED.value if reasons else CVParsingStatus.COMPLETED.value,
                 parsed_data,
                 r2_key=r2_key,
                 contact_email=contact_email,
+                flag_reasons=reasons or None,
             )
             logger.info("CV Parse cache hit", extra={"hash": cv_text_hash})
 
@@ -241,10 +263,124 @@ class CVParsingService:
         result = await self._repo.list_submission(
             requesting_user, status, cursor, limit
         )
+        review = await self._repo.review_info_for([s.id for s in result["items"]])
         result["items"] = [
-            SubmissionResponse.from_submission(s) for s in result["items"]
+            SubmissionResponse.from_submission(s, review[s.id]) for s in result["items"]
         ]
         return result
+
+    # ── Reviewing a flagged CV (admins) ──────────────────────────────────────────────────────
+    # A CV is flagged when the reader was unsure of it (a scan, a low-confidence read, not in
+    # English). A flagged CV is kept out of Talent Matches and Candidate Search. An admin can
+    # correct what was read, then approve it (it then joins matches and search like any CV read
+    # cleanly), or take it out of the pool ("Remove from pool", talent_pool). Decision of
+    # 2026-12-14 in docs/08_DECISIONS.md. Every change is written to the admin audit log, with
+    # the values before it, so what the reader read is never lost.
+
+    async def _flagged_for_review(self, submission_id: uuid.UUID) -> ParsedCVSubmission:
+        """The flagged submission, locked; refuses one that cannot be reviewed."""
+        from app.core.exceptions import SubmissionNotFound, ValidationException
+
+        submission = await self._repo.get_for_review(submission_id)
+        if submission is None:
+            raise SubmissionNotFound()
+        review = (await self._repo.review_info_for([submission.id]))[submission.id]
+        if review.candidate_owned:
+            raise ValidationException(
+                "This CV belongs to a candidate's own account, so only they can change it.",
+                code="CV_OWNED_BY_CANDIDATE",
+            )
+        if submission.parse_status != CVParsingStatus.FLAGGED.value:
+            raise ValidationException(
+                "This CV is no longer waiting for review. Refresh the list to see where it is.",
+                code="CV_NOT_FLAGGED",
+                status_code=409,
+            )
+        if not isinstance(submission.parsed_data, dict):
+            raise ValidationException(
+                "Nothing was read from this CV, so there is nothing to correct or approve.",
+                code="CV_NOT_READ",
+            )
+        return submission
+
+    async def _response(self, submission: ParsedCVSubmission):
+        from app.modules.ai.schema import SubmissionResponse
+
+        review = await self._repo.review_info_for([submission.id])
+        return SubmissionResponse.from_submission(submission, review[submission.id])
+
+    async def edit_flagged_fields(
+        self, submission_id: uuid.UUID, changes: dict, admin: User
+    ):
+        """Correct what was read from a flagged CV. ``changes`` holds only the fields sent.
+        Nothing else happens until the CV is approved."""
+        from app.core.exceptions import ValidationException
+        from app.modules.admin.repository import AdminRepository
+
+        if not changes:
+            raise ValidationException("Nothing to change.", code="NOTHING_TO_CHANGE")
+        submission = await self._flagged_for_review(submission_id)
+
+        cleaned = {key: _clean_field(key, value) for key, value in changes.items()}
+        before = submission.parsed_data
+        changed = {key: value for key, value in cleaned.items() if before.get(key) != value}
+        if changed:
+            after = {**before, **changed}
+            # Matching and scoring skip a CV with nothing to judge it on: keep that in step.
+            after["usable"] = parsed_data_is_usable(after)
+            submission.parsed_data = after
+            await AdminRepository(self._db).write_audit_log(
+                admin_id=admin.id,
+                action="CV_FIELDS_EDITED",
+                target_type="cv_submission",
+                target_id=submission.id,
+                log_metadata={
+                    "before": {key: before.get(key) for key in changed},
+                    "after": changed,
+                },
+            )
+        response = await self._response(submission)
+        await self._db.commit()
+        return response
+
+    async def approve_flagged(self, submission_id: uuid.UUID, admin: User):
+        """Accept a flagged CV as it stands (corrected or not): it is treated from now on like
+        a CV read cleanly. Its pool CV gets its matching data and, when it was added for a job,
+        its score for that job, the same work a clean read starts."""
+        from app.core.exceptions import ValidationException
+        from app.modules.admin.repository import AdminRepository
+
+        submission = await self._flagged_for_review(submission_id)
+        if not parsed_data_is_usable(submission.parsed_data):
+            raise ValidationException(
+                "Nothing usable was read from this CV. Add at least one skill before approving it.",
+                code="CV_NOT_USABLE",
+            )
+        submission.parse_status = CVParsingStatus.COMPLETED.value
+        # flag_reasons stay: the screen shows the CV was approved after a flag, and why.
+        await AdminRepository(self._db).write_audit_log(
+            admin_id=admin.id,
+            action="CV_APPROVED",
+            target_type="cv_submission",
+            target_id=submission.id,
+            log_metadata={"flag_reasons": list(submission.flag_reasons or [])},
+        )
+        response = await self._response(submission)
+        await self._db.commit()
+
+        if response.talent_pool_profile_id and not response.removed_from_pool:
+            try:
+                from app.modules.ai.tasks import generate_talent_pool_embedding_task
+
+                generate_talent_pool_embedding_task.delay(str(response.talent_pool_profile_id))
+            except Exception:
+                # The hourly backstop (missing_talent_pool_embeddings) picks it up instead.
+                logger.warning(
+                    "approve_flagged: could not queue the embedding for submission %s",
+                    submission.id,
+                    exc_info=True,
+                )
+        return response
 
     async def get_monthly_cost_summary(self) -> dict:
         """Return the current month's total LLM cost and call count.

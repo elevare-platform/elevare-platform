@@ -12,6 +12,7 @@ from app.core.pagination import paginate_cursor
 from app.core.storage import StorageService
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import CVParsingCost, ParsedCVSubmission
+from app.modules.ai.schema import SubmissionReviewInfo
 from app.modules.users.models import User
 
 
@@ -36,6 +37,7 @@ class CVParsingRepo:
         parsed_data: dict | None = None,
         r2_key: str | None = None,
         contact_email: str | None = None,
+        flag_reasons: list[str] | None = None,
     ) -> ParsedCVSubmission:
         """Create a new ParsedCVSubmission record and return it."""
         submission = ParsedCVSubmission(
@@ -46,6 +48,7 @@ class CVParsingRepo:
             parsed_data=parsed_data,
             r2_key=r2_key,
             contact_email=contact_email,
+            flag_reasons=flag_reasons,
         )
         self._db.add(submission)
         await self._db.flush()
@@ -64,6 +67,58 @@ class CVParsingRepo:
         )
         result = await self._db.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def get_for_review(self, submission_id: uuid.UUID) -> ParsedCVSubmission | None:
+        """The submission, locked until the end of the transaction, so two admins reviewing
+        the same CV (an edit and an approve, or two approves) take turns."""
+        stmt = (
+            select(ParsedCVSubmission)
+            .options(selectinload(ParsedCVSubmission.uploader))
+            .where(ParsedCVSubmission.id == submission_id)
+            .with_for_update(of=ParsedCVSubmission)
+            .execution_options(populate_existing=True)
+        )
+        result = await self._db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def review_info_for(
+        self, submission_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, SubmissionReviewInfo]:
+        """For each submission: its talent pool CV (one still in the pool first), and whether
+        it is a candidate's own CV. Two queries for a whole page, not two per row."""
+        from app.modules.candidates.models import CandidateCvs
+        from app.modules.talent_pool.enums import TalentPoolStatus
+        from app.modules.talent_pool.models import TalentPoolProfiles
+
+        info = {sid: SubmissionReviewInfo() for sid in submission_ids}
+        if not submission_ids:
+            return info
+
+        pool_rows = await self._db.execute(
+            select(
+                TalentPoolProfiles.parsed_submission_id,
+                TalentPoolProfiles.id,
+                TalentPoolProfiles.status,
+            )
+            .where(TalentPoolProfiles.parsed_submission_id.in_(submission_ids))
+            .order_by(TalentPoolProfiles.created_at, TalentPoolProfiles.id)
+        )
+        for submission_id, profile_id, status in pool_rows.all():
+            entry = info[submission_id]
+            archived = status == TalentPoolStatus.ARCHIVED.value
+            # Keep the first one still in the pool; an archived one only when there is no other.
+            if entry.talent_pool_profile_id is None or (entry.removed_from_pool and not archived):
+                entry.talent_pool_profile_id = profile_id
+                entry.removed_from_pool = archived
+
+        owned = await self._db.execute(
+            select(CandidateCvs.submission_id)
+            .where(CandidateCvs.submission_id.in_(submission_ids))
+            .distinct()
+        )
+        for (submission_id,) in owned.all():
+            info[submission_id].candidate_owned = True
+        return info
 
     async def get_with_r2_key_by_hash(
         self,
