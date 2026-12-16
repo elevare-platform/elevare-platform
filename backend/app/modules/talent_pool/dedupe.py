@@ -12,11 +12,11 @@ The rule, in short:
     the uploader gets a profile of their own.
   * The same CV for the same job (or both without a job) is a duplicate.
   * A CV with no job, when it is already in the pool for a job, is a duplicate too.
-  * A CV already in the pool WITHOUT a job, uploaded again for a job, is attached to that job
-    (not copied), when it is the uploader's own profile.
-  * The same CV for a DIFFERENT job gets its own profile: a profile holds one score, so sharing one
-    between two jobs would take away the ability to rank it in the second. (Plan item 5B, a score
-    per job, is what makes sharing right.)
+  * A CV already in the pool, uploaded again for a job it is not on, joins that job (it is not
+    copied) when it is the uploader's own profile: one CV can be on several jobs, with a score and
+    a status for each (plan 16.5).
+  * A DIFFERENT CV of the same person for another job gets its own profile: each job keeps the CV
+    that was sent for it. (When the person's earlier CV is on no job yet, that one joins instead.)
   * An archived profile never counts: uploading the CV again is a request to add it again.
 It does not matter whether the earlier copy has finished parsing or been stored yet.
 
@@ -163,6 +163,15 @@ Action = Literal["create", "duplicate", "attach"]
 
 
 @dataclass(frozen=True)
+class Found:
+    """A profile already in the pool that matches an upload."""
+
+    profile: TalentPoolProfiles
+    same_file: bool  # the identical CV; otherwise another CV of the same person
+    jobs: frozenset[uuid.UUID] = frozenset()  # the jobs whose pipeline it is in
+
+
+@dataclass(frozen=True)
 class Decision:
     action: Action
     existing: TalentPoolProfiles | None = None
@@ -187,13 +196,14 @@ async def find_in_scope(
     owner_is_admin: bool,
     email: str | None = None,
     owner_org_id: uuid.UUID | None = None,
-) -> list[TalentPoolProfiles]:
+) -> list[Found]:
     """Profiles with this CV content, or of the person with this email (from the CV), that the
-    uploader can already see, newest first.
+    uploader can already see, newest first, each with the jobs it is on.
 
     Same visibility as the pool listing: an employer sees their company's uploads (``owned_by``)
     and what an admin added; an admin's own pool is the platform pool (what admins added), so an
     admin upload never attaches to an employer's private profile."""
+    from app.modules.talent_pool import job_entries
     from app.modules.talent_pool.repository import owned_by
 
     added_by_admin = (
@@ -209,7 +219,7 @@ async def find_in_scope(
         else or_(owned_by(owner_id, owner_org_id), added_by_admin)
     )
     result = await db.execute(
-        select(TalentPoolProfiles)
+        select(TalentPoolProfiles, ParsedCVSubmission.cv_text_hash)
         .join(
             ParsedCVSubmission,
             TalentPoolProfiles.parsed_submission_id == ParsedCVSubmission.id,
@@ -223,7 +233,12 @@ async def find_in_scope(
         )
         .order_by(TalentPoolProfiles.created_at.desc(), TalentPoolProfiles.id)
     )
-    return list(result.scalars().all())
+    rows = result.all()
+    jobs = await job_entries.jobs_by_cv(db, [profile.id for profile, _ in rows])
+    return [
+        Found(profile, found_hash == cv_hash, frozenset(jobs.get(profile.id, ())))
+        for profile, found_hash in rows
+    ]
 
 
 def _company_owns(
@@ -236,22 +251,28 @@ def _company_owns(
 
 
 def decide(
-    candidates: list[TalentPoolProfiles],
+    candidates: list[Found],
     job_id: uuid.UUID | None,
     owner_id: uuid.UUID,
     owner_org_id: uuid.UUID | None = None,
 ) -> Decision:
-    """What to do with an upload for ``job_id``, given the profiles already in the pool. A
-    no-job profile the uploader's company owns joins the job instead of a second profile."""
-    for profile in candidates:
-        if profile.sourced_for_job_id == job_id:
-            return Decision("duplicate", profile)
-    if job_id is None and candidates:
-        return Decision("duplicate", candidates[0])
-    if job_id is not None:
-        for profile in candidates:
-            if profile.sourced_for_job_id is None and _company_owns(
-                profile, owner_id, owner_org_id
-            ):
-                return Decision("attach", profile)
+    """What to do with an upload for ``job_id``, given the profiles already in the pool. Of the
+    profiles the uploader's company owns, the same CV joins the job whatever other jobs it is
+    on; another CV of the person joins only when it is on no job."""
+    if job_id is None:
+        if not candidates:
+            return Decision("create")
+        # The one on no job when there is one, so the answer names a job only when it must.
+        without_job = [found for found in candidates if not found.jobs]
+        return Decision("duplicate", (without_job or candidates)[0].profile)
+    for found in candidates:
+        if job_id in found.jobs:
+            return Decision("duplicate", found.profile)
+    ours = [f for f in candidates if _company_owns(f.profile, owner_id, owner_org_id)]
+    for joins in (
+        [f for f in ours if f.same_file],
+        [f for f in ours if not f.jobs],
+    ):
+        if joins:
+            return Decision("attach", joins[0].profile)
     return Decision("create")

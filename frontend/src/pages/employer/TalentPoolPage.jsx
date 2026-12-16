@@ -949,8 +949,13 @@ export default function TalentPoolPage() {
   }
 
   const handleInPoolChange = async (profileId, returnToPool) => {
+    // A CV can be on several jobs, and removing it counts for all of them: say so first.
+    const jobCount = profiles.find(p => p.id === profileId)?.pipeline_job_count ?? 0
     if (!returnToPool && !window.confirm(
-      'Remove this candidate from the pool? They will no longer show in matches or search, or be picked for new shortlists. You can return them later.'
+      (jobCount > 1
+        ? `This CV is on ${jobCount} jobs. Remove it from the pool for all of them?`
+        : 'Remove this candidate from the pool?')
+      + ' They will no longer show in matches or search, or be picked for new shortlists. You can return them later.'
     )) return
     try {
       const action = returnToPool ? 'return-to-pool' : 'remove-from-pool'

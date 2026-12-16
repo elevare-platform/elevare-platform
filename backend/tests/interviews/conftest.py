@@ -146,7 +146,8 @@ async def give_job_entries(db_session, *profiles, job_id=None, **score) -> None:
     await db_session.flush()
     for profile in profiles:
         target = job_id or profile.sourced_for_job_id
-        await job_entries.get_or_make(db_session, profile, target)
+        if target == profile.sourced_for_job_id:
+            await job_entries.put_on_job(db_session, profile, target)
         await job_entries.record_score(db_session, profile, target, score)
 
 
@@ -192,7 +193,7 @@ async def make_talent_pool_profile(
     await db_session.flush()
     if with_entry and profile.sourced_for_job_id is not None:
         # A CV on a job has its entry for that job (plan 5B), as every upload path leaves it.
-        await job_entries.mirror(db_session, profile)
+        await job_entries.put_on_job(db_session, profile, profile.sourced_for_job_id)
         await job_entries.record_score(db_session, profile, profile.sourced_for_job_id, score)
     return profile
 

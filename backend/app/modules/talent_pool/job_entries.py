@@ -7,9 +7,9 @@ lives only on its entry too; the CV's own ``status`` column is the CV-wide "in t
 the CV is not on (Talent Matches "score this profile") is an entry with ``in_pipeline`` false, so
 the CV does not appear in that job's pipeline.
 
-A CV is in a job's pipeline when its entry there has ``in_pipeline`` true (``on_job``, plan 16.5).
-Every reader asks the entries. ``sourced_for_job_id`` on the CV is the job it was first added for;
-the writers still keep the two the same, one job per CV, until plan 16.5 step 2.
+A CV is in a job's pipeline when its entry there has ``in_pipeline`` true (``on_job``, plan 16.5),
+and it can be in several jobs' pipelines at once: ``put_on_job`` is the one way in. Every reader
+asks the entries. ``sourced_for_job_id`` on the CV is only the job it was first added for.
 """
 
 from __future__ import annotations
@@ -72,19 +72,44 @@ async def job_ids(db: AsyncSession, profile_id: uuid.UUID) -> list[uuid.UUID]:
     return list(result.scalars().all())
 
 
-async def mirror(
-    db: AsyncSession, profile: TalentPoolProfiles, *, added_by: uuid.UUID | None = None
+async def jobs_by_cv(
+    db: AsyncSession, profile_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """The jobs whose pipeline each of these CVs is in (one query). A CV on no job is left out."""
+    found: dict[uuid.UUID, set[uuid.UUID]] = {}
+    if not profile_ids:
+        return found
+    result = await db.execute(
+        select(TalentPoolJobEntry.talent_pool_profile_id, TalentPoolJobEntry.job_id).where(
+            TalentPoolJobEntry.talent_pool_profile_id.in_(profile_ids),
+            TalentPoolJobEntry.in_pipeline.is_(True),
+        )
+    )
+    for profile_id, job_id in result.all():
+        found.setdefault(profile_id, set()).add(job_id)
+    return found
+
+
+async def put_on_job(
+    db: AsyncSession,
+    profile: TalentPoolProfiles,
+    job_id: uuid.UUID | None,
+    *,
+    added_by: uuid.UUID | None = None,
 ) -> None:
-    """The CV is on the job in ``sourced_for_job_id``: make sure it has an entry there that
-    is in the pipeline. Does nothing for a CV on no job. Does not commit: call it before the
+    """Put the CV in this job's pipeline; the other jobs it is on are left as they are. Does
+    nothing without a job (a CV added to the pool only). Does not commit: call it before the
     commit of the write it follows.
 
-    A new entry starts as "new" and unscored; an existing one keeps its status and score.
+    A new entry starts as "new" and unscored; an existing one keeps its status and score (a
+    score from Talent Matches is kept when the CV joins the job).
     ``added_by``: who put the CV on the job, kept only when the entry is made.
     """
-    job_id = profile.sourced_for_job_id
     if job_id is None:
         return
+    if profile.sourced_for_job_id is None:
+        profile.sourced_for_job_id = job_id
+        await db.flush()
     stmt = insert(TalentPoolJobEntry).values(
         id=uuid.uuid4(),
         job_id=job_id,
@@ -162,8 +187,9 @@ def show_for_job(response, profile: TalentPoolProfiles, entry: TalentPoolJobEntr
 async def get_or_make(
     db: AsyncSession, profile: TalentPoolProfiles, job_id: uuid.UUID
 ) -> TalentPoolJobEntry:
-    """The CV's entry for the job, made when there is none. A made entry is in the job's
-    pipeline only when the CV is on that job; otherwise it only holds the CV's score for it.
+    """The CV's entry for the job, made when there is none. A made entry is outside the job's
+    pipeline and only holds the CV's status and score for it: a CV on the job already has its
+    entry, from ``put_on_job``.
     Two callers at once both get the one row (the insert skips on the unique constraint)."""
     await db.execute(
         insert(TalentPoolJobEntry)
@@ -171,7 +197,7 @@ async def get_or_make(
             id=uuid.uuid4(),
             job_id=job_id,
             talent_pool_profile_id=profile.id,
-            in_pipeline=profile.sourced_for_job_id == job_id,
+            in_pipeline=False,
         )
         .on_conflict_do_nothing(constraint=_CONSTRAINT)
     )

@@ -401,6 +401,21 @@ describe('TalentPoolPage, status per job and removing from the pool', () => {
     expect(await screen.findAllByRole('button', { name: /Return to pool/ })).toHaveLength(2)
   })
 
+  it('says how many jobs a CV is on before removing it, and keeps it when the answer is no', async () => {
+    api.get.mockImplementation(async (url) => {
+      if (url === LIST_URL) return { data: { items: [{ ...OWN, pipeline_job_count: 2 }], next_cursor: null, total: 1 } }
+      return { data: { items: [], next_cursor: null } }
+    })
+    window.confirm.mockReturnValue(false)
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+
+    fireEvent.click(screen.getByRole('button', { name: /Remove from pool/ }))
+
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('This CV is on 2 jobs.'))
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
   it('returns a removed CV without asking', async () => {
     api.post.mockResolvedValue({ data: { status: 'new', removed_from_pool: false } })
     render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)

@@ -67,6 +67,7 @@ class TalentPoolProfiles(BaseModel):
         String(200),
         nullable=True,
     )
+    # The job it was FIRST added for. The jobs it is on now are its ``TalentPoolJobEntry`` rows.
     sourced_for_job_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("jobs.id", ondelete="SET NULL"),
@@ -254,7 +255,8 @@ class JobShortlistResult(BaseModel):
         ForeignKey("talent_pool_profiles.id", ondelete="CASCADE"),
         nullable=False,
     )
-    # The pipeline entry it became, when it was added (the same row, or its copy for this job).
+    # The CV that joined the pipeline, when it was added: this same one, or (runs before plan
+    # 16.5) the copy that was made for the job.
     added_profile_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("talent_pool_profiles.id", ondelete="SET NULL"),

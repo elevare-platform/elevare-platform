@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import select
 
 from app.core.exceptions import PermissionDeniedException, ValidationException
 from app.core.ownership import owns_pool_cv, pool_cv_company
@@ -19,7 +18,6 @@ from app.modules.introductions.models import IntroductionRequest
 from app.modules.introductions.repository import IntroductionRepository
 from app.modules.introductions.service import IntroductionService
 from app.modules.talent_pool import dedupe
-from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.repository import TalentPoolRepository
 from app.modules.talent_pool.service import TalentPoolService
 from tests.conftest import (
@@ -377,16 +375,29 @@ async def test_a_role_notification_stays_with_the_company_when_the_sender_leaves
 
 def test_a_colleagues_cv_with_no_job_joins_the_job_instead_of_a_second_copy():
     organization_id = uuid.uuid4()
-    colleagues = SimpleNamespace(
-        sourced_for_job_id=None, organization_id=organization_id, added_by=uuid.uuid4()
-    )
+    colleagues = SimpleNamespace(organization_id=organization_id, added_by=uuid.uuid4())
     job_id = uuid.uuid4()
+    found = dedupe.Found(colleagues, same_file=False)
 
-    decision = dedupe.decide([colleagues], job_id, uuid.uuid4(), organization_id)
-    elsewhere = dedupe.decide([colleagues], job_id, uuid.uuid4(), uuid.uuid4())
+    decision = dedupe.decide([found], job_id, uuid.uuid4(), organization_id)
+    elsewhere = dedupe.decide([found], job_id, uuid.uuid4(), uuid.uuid4())
 
     assert decision.action == "attach" and decision.existing is colleagues
     assert elsewhere.action == "create"
+
+
+def test_a_colleagues_cv_on_another_job_joins_this_one_only_when_it_is_the_same_file():
+    organization_id, job_id, other_job = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    profile = SimpleNamespace(organization_id=organization_id, added_by=uuid.uuid4())
+
+    def decided(same_file, *jobs, company=organization_id):
+        found = dedupe.Found(profile, same_file=same_file, jobs=frozenset(jobs))
+        return dedupe.decide([found], job_id, uuid.uuid4(), company).action
+
+    assert decided(True, other_job) == "attach"
+    assert decided(False, other_job) == "create"  # each job keeps the CV sent for it
+    assert decided(True, other_job, job_id) == "duplicate"
+    assert decided(True, other_job, company=uuid.uuid4()) == "create"
 
 
 @pytest.mark.asyncio
@@ -403,7 +414,7 @@ async def test_a_colleagues_copy_of_the_same_cv_counts_as_already_in_the_pool(db
         db_session, "same-cv", stranger.id, False, owner_org_id=stranger.organization_id
     )
 
-    assert [p.id for p in seen_by_colleague] == [profile.id]
+    assert [(f.profile.id, f.same_file) for f in seen_by_colleague] == [(profile.id, True)]
     assert seen_by_stranger == []
 
 
@@ -425,27 +436,3 @@ async def test_a_colleague_and_an_admin_may_open_talent_matches_and_a_stranger_m
             await service.get_job_matches(job_id=job.id, current_user=allowed)
     with pytest.raises(PermissionDeniedException):
         await service.get_job_matches(job_id=job.id, current_user=stranger)
-
-
-# Stamping
-
-
-@pytest.mark.asyncio
-async def test_a_shortlist_copy_for_another_job_keeps_the_company(db_session):
-    from app.modules.talent_pool.shortlist import _add_to_pipeline
-
-    owner, organization = await company(db_session)
-    first_job = await a_job(db_session, owner)
-    second_job = await a_job(db_session, owner)
-    profile = await cv(db_session, owner, sourced_for_job_id=first_job.id)
-    await db_session.refresh(profile, ["parsed_submission"])
-
-    copy = await _add_to_pipeline(db_session, profile, second_job)
-
-    assert copy.id != profile.id
-    stored = (
-        await db_session.execute(
-            select(TalentPoolProfiles.organization_id).where(TalentPoolProfiles.id == copy.id)
-        )
-    ).scalar_one()
-    assert stored == organization.id

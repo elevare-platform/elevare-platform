@@ -92,6 +92,9 @@ class TalentPoolProfileResponse(BaseModel):
     # archive). On a job's pipeline ``status`` is the CV's status for that job (plan 5B), so
     # this is how a removed CV is told apart there.
     removed_from_pool: bool = False
+    # How many jobs' pipelines the CV is in: "Remove from pool" takes it off all of them, so the
+    # screen says so first. Only on the list, and only for someone who may remove it.
+    pipeline_job_count: int | None = None
     # On a job's pipeline: this person also applied for the job (the email in the CV is the
     # applicant's account email), so the two rows are one person. Only set on a job's list.
     also_applied: bool = False

@@ -216,7 +216,7 @@ async def get_top_matches_for_job(
 @dataclass
 class _Added:
     """What happened to one uploaded CV: ``queued`` (a new profile), ``duplicate`` (already in
-    the pool, nothing added), ``attached`` (already in the pool without a job, now on this one),
+    the pool, nothing added), ``attached`` (already in the pool, now on this job too),
     ``already_applied`` (the person applied for this job; nothing added) or ``registered`` (an
     admin's upload of someone with their own account; nothing added, ``profile`` is their own
     profile when they have one yet). See ``dedupe``."""
@@ -330,6 +330,9 @@ class TalentPoolService:
             raise PlatformError(REGISTERED_MESSAGE, "CANDIDATE_REGISTERED", 409)
         response = TalentPoolProfileResponse.model_validate(added.profile)
         response.already_in_pool = added.status in ("duplicate", "registered")
+        if added.status != "registered" and data.sourced_for_job_id:
+            # The job it was uploaded for, not the first one the CV was ever on.
+            response.sourced_for_job_id = data.sourced_for_job_id
         return await self._enrich(added.profile, response)
 
     async def _require_job_access(self, current_user: User, job_id: uuid.UUID | None) -> None:
@@ -393,14 +396,13 @@ class TalentPoolService:
             return _Added("duplicate", decision.existing, None)
 
         if decision.action == "attach":
-            # Already in the pool without a job, and uploaded again for one: it joins that
-            # job's pipeline, rather than becoming a second profile.
+            # Already in the pool, and uploaded again for a job it is not on: it joins that
+            # job's pipeline, rather than becoming a second profile. Other jobs keep it.
             profile = decision.existing
-            profile.sourced_for_job_id = data.sourced_for_job_id
-            await job_entries.mirror(self._db, profile, added_by=current_user.id)
+            await job_entries.put_on_job(self._db, profile, job_id, added_by=current_user.id)
             await self._db.commit()
             if can_auto_score:
-                score_talent_pool_profile_task.delay(str(profile.id))
+                score_talent_pool_profile_task.delay(str(profile.id), str(job_id))
             return _Added("attached", profile, None)
 
         staged = await self._cv_service.stage_cv(
@@ -417,12 +419,12 @@ class TalentPoolService:
                 "status": TalentPoolStatus.NEW.value,
             }
         )
-        await job_entries.mirror(self._db, profile, added_by=current_user.id)
+        await job_entries.put_on_job(self._db, profile, job_id, added_by=current_user.id)
         await self._db.commit()
         # Only after the commit: a worker cannot see rows that are not committed yet.
         staged.dispatch()
-        if data.sourced_for_job_id and can_auto_score:
-            score_talent_pool_profile_task.delay(str(profile.id))
+        if job_id and can_auto_score:
+            score_talent_pool_profile_task.delay(str(profile.id), str(job_id))
         return _Added("queued", profile, staged.submission.id)
 
     async def submit_batch(
@@ -455,19 +457,19 @@ class TalentPoolService:
                         }
                     )
                     continue
+                # The job uploaded for; without one, the job a CV already here was first added for.
+                linked_job_id = data.sourced_for_job_id or added.profile.sourced_for_job_id
                 results.append(
                     {
                         "filename": filename,
                         # queued: a new profile; duplicate: already in the pool, nothing
-                        # added; attached: already in the pool without a job, now on this one
+                        # added; attached: already in the pool, now on this job too
                         "status": added.status,
                         "profile_id": str(added.profile.id),
                         "submission_id": str(added.submission_id)
                         if added.submission_id
                         else None,
-                        "linked_job_id": str(added.profile.sourced_for_job_id)
-                        if added.profile.sourced_for_job_id
-                        else None,
+                        "linked_job_id": str(linked_job_id) if linked_job_id else None,
                     }
                 )
             except PlanLimitReachedException as e:
@@ -562,9 +564,23 @@ class TalentPoolService:
             else set()
         )
 
+        # How many jobs each CV is on, asked before it is removed from the pool. Only for those
+        # who may remove it: how many companies have Elevare's CV on a job is not theirs to see.
+        removable = [
+            profile.id
+            for profile in result["items"]
+            if is_admin or owns_pool_cv(current_user, profile)
+        ]
+        on_jobs = await job_entries.jobs_by_cv(self._db, removable)
+
         enriched = []
         for profile in result["items"]:
             resp = TalentPoolProfileResponse.model_validate(profile)
+            if job_id:
+                # The job being looked at, not the first one the CV was ever on.
+                resp.sourced_for_job_id = job_id
+            if profile.id in removable:
+                resp.pipeline_job_count = len(on_jobs.get(profile.id, ()))
             resp = await self._enrich(profile, resp)
             resp.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
             resp.also_applied = profile.id in applied
@@ -826,11 +842,11 @@ class TalentPoolService:
         current_user: User,
     ) -> TalentPoolProfileResponse:
         """Set a CV's status (new / shortlisted / archived) for ONE job (plan 5B): its entry
-        for ``data.job_id``, or for the job the CV is on when the request names none (what the
-        screens sent before job_id existed). Only someone who may manage that job (an admin: any
-        job), and only for a CV they can see (their company's, Elevare's, or a registered
-        candidate shown in Talent Matches). A CV not on the job gets an entry outside its
-        pipeline. The CV-wide "remove from the pool" is ``set_in_pool``.
+        for ``data.job_id``, or for the one job the CV is on when the request names none (what
+        the screens sent before job_id existed; on several jobs it must be named). Only someone
+        who may manage that job (an admin: any job), and only for a CV they can see (their
+        company's, Elevare's, or a registered candidate shown in Talent Matches). A CV not on
+        the job gets an entry outside its pipeline. The CV-wide "remove from the pool" is ``set_in_pool``.
 
         Sends a shortlist notification email when the status becomes SHORTLISTED, only to a
         candidate the company may contact: its own upload, a registered candidate whose profile
@@ -853,11 +869,14 @@ class TalentPoolService:
             )
         ):
             raise SubmissionNotFound()
-        job_id = data.job_id or profile.sourced_for_job_id
+        job_id = data.job_id
         if job_id is None:
-            raise ValidationException(
-                "This candidate is not on a job. Open the job to change their status for it."
-            )
+            on_jobs = await job_entries.job_ids(self._db, profile.id)
+            if len(on_jobs) != 1:
+                raise ValidationException(
+                    "A candidate's status is for one job. Open the job to change it there."
+                )
+            job_id = on_jobs[0]
         await self._require_job_access(current_user, job_id)
 
         entry = await job_entries.get_or_make(self._db, profile, job_id)
