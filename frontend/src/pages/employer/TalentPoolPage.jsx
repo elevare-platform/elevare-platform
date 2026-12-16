@@ -66,7 +66,7 @@ function PoolMembershipButton({ profile, isAdmin, onInPoolChange }) {
   return (
     <button
       onClick={() => onInPoolChange(profile.id, removed)}
-      className="text-xs font-medium text-text-muted hover:text-brand-blue flex items-center gap-1"
+      className="flex-shrink-0 text-xs font-medium text-text-muted hover:text-brand-blue flex items-center gap-1"
     >
       <Archive size={11} /> {removed ? 'Return to pool' : 'Remove from pool'}
     </button>
@@ -706,7 +706,6 @@ function PipelineRow({ profile, isAdmin, onPromote, onInPoolChange, onSeen }) {
         {/* Hidden until hover on a desktop. A phone has no hover, so there the buttons are
             always shown (and a keyboard user reaches them through focus-within). */}
         <div className="flex flex-wrap items-center gap-2 ml-auto sm:ml-0 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
-          <PoolMembershipButton profile={profile} isAdmin={isAdmin} onInPoolChange={onInPoolChange} />
           {/* Shortlisting is per job, so in the pool an admin can promote any CV still in it. */}
           {isAdmin && !['promoted', 'promoted_pending', 'archived'].includes(profile.status) && (
             <button onClick={() => onPromote(profile.id)}
@@ -724,6 +723,8 @@ function PipelineRow({ profile, isAdmin, onPromote, onInPoolChange, onSeen }) {
             </button>
           )}
         </div>
+        {/* Always shown: hidden until hover, employers could not find how to remove a CV. */}
+        <PoolMembershipButton profile={profile} isAdmin={isAdmin} onInPoolChange={onInPoolChange} />
         </div>
       </div>
 

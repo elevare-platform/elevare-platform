@@ -752,7 +752,9 @@ async def _process_attachment(
         found = await dedupe.find_in_scope(
             db, cv_hash, owner_id, owner_is_admin, email=cv_email, owner_org_id=company_id
         )
-        decision = dedupe.decide(found, sourced_for_job_id, owner_id, company_id)
+        decision = dedupe.decide(
+            found, sourced_for_job_id, owner_id, company_id, owner_is_admin=owner_is_admin
+        )
         if decision.action == "duplicate":
             await db.commit()  # ends the transaction and the lock
             return "deduplicated"

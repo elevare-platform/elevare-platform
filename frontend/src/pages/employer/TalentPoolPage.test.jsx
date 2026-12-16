@@ -376,6 +376,14 @@ describe('TalentPoolPage, status per job and removing from the pool', () => {
     expect(screen.queryByDisplayValue('Move to…')).not.toBeInTheDocument()
   })
 
+  it('shows Remove from pool without needing the mouse over the row', async () => {
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    await screen.findByText('Own Ola')
+
+    const button = screen.getByRole('button', { name: /Remove from pool/ })
+    expect(button.closest('[class*="opacity-0"]')).toBeNull()
+  })
+
   it('lets an admin, and only an admin, promote a CV that is still in the pool', async () => {
     AUTH.user = { role: 'ADMIN' }
     const { unmount } = render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)

@@ -27,7 +27,7 @@ from app.modules.talent_pool.models import TalentPoolProfiles
 from app.modules.talent_pool.schema import TalentPoolSubmitRequest
 from app.modules.talent_pool.service import TalentPoolService
 from app.modules.users.models import User
-from tests.conftest import make_admin, make_employer, make_job
+from tests.conftest import make_admin, make_employer, make_job, make_organization_for
 from tests.interviews.conftest import make_talent_pool_profile
 
 PENDING = CVParsingStatus.PENDING.value
@@ -360,6 +360,59 @@ async def test_an_admin_upload_never_attaches_to_an_employers_private_profile(db
     assert result.status == "queued"
     assert result.profile.id != private.id
     assert result.profile.added_by == admin.id
+
+
+async def two_admins(db_session):
+    admins = [make_admin(), make_admin()]
+    db_session.add_all(admins)
+    await db_session.flush()
+    return admins
+
+
+@pytest.mark.asyncio
+async def test_the_same_cv_another_admin_added_joins_the_job_with_no_second_copy(db_session, scoring):
+    """Elevare's CVs are one pool, whichever admin added them."""
+    service, _ = pool(db_session)
+    first_admin, second_admin = await two_admins(db_session)
+    owner = await employer(db_session)
+    first_job, second_job = await job_for(db_session, owner), await job_for(db_session, owner)
+    existing = await existing_cv(db_session, first_admin, CV, job=first_job)
+
+    result = await add(service, second_admin, CV, job=second_job)
+
+    assert (result.status, result.profile.id) == ("attached", existing.id)
+    assert set(await job_entries.job_ids(db_session, existing.id)) == {first_job.id, second_job.id}
+    assert await profiles_of(db_session, second_admin) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_companys_cv_stays_the_companys_when_its_uploader_became_an_admin(db_session, scoring):
+    service, _ = pool(db_session)
+    former_employer, admin = await two_admins(db_session)
+    owner = await employer(db_session)
+    await make_organization_for(db_session, owner)
+    job = await job_for(db_session, owner)
+    theirs = await existing_cv(
+        db_session, former_employer, CV, organization_id=owner.organization_id
+    )
+
+    result = await add(service, admin, CV, job=job)
+
+    assert result.status == "queued" and result.profile.id != theirs.id
+
+
+@pytest.mark.asyncio
+async def test_a_newer_cv_is_kept_when_another_admin_added_the_persons_old_one(db_session, scoring):
+    """Only the identical file joins across admins: the newer file must not be thrown away."""
+    service, _ = pool(db_session)
+    first_admin, second_admin = await two_admins(db_session)
+    job = await job_for(db_session, await employer(db_session))
+    email = f"ada.{uuid.uuid4().hex[:10]}@gmail.com"
+    old = await add(service, first_admin, f"Ada Obi\n{email}\nMarch".encode())
+
+    new = await add(service, second_admin, f"Ada Obi\n{email}\nJuly".encode(), job=job)
+
+    assert new.status == "queued" and new.profile.id != old.profile.id
 
 
 # --- what does not matter ----------------------------------------------------------------
