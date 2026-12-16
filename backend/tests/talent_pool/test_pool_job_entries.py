@@ -17,7 +17,7 @@ from app.core.exceptions import (
     ValidationException,
 )
 from app.modules.ai.enums import CVParsingStatus
-from app.modules.ai.scoring_outcome import SCORING_FAILED, ScoringFailed
+from app.modules.ai.scoring_outcome import CV_UNREADABLE, SCORING_FAILED, ScoringFailed
 from app.modules.ai.tasks import job_scoring_hash
 from app.modules.jobs.repository import JobRepository
 from app.modules.rescore.repository import RescoreRepository
@@ -30,6 +30,7 @@ from tests.ai.test_scoring_failure import (  # noqa: F401  (task_environment is 
     FAILED,
     GOOD,
     READABLE,
+    UNREADABLE,
     FakeAI,
     talent_pool_case,
     task_environment,
@@ -89,7 +90,7 @@ async def on_job(db_session, employer, job, **row):
         status="new",
         **row,
     )
-    await job_entries.mirror(db_session, profile, added_by=employer.id)
+    await job_entries.put_on_job(db_session, profile, job.id, added_by=employer.id)
     return profile
 
 
@@ -170,6 +171,25 @@ async def test_a_failure_for_another_job_leaves_its_own_jobs_score(db_session, m
     assert other.ai_score_failure == SCORING_FAILED and not other.in_pipeline
 
 
+@pytest.mark.asyncio
+async def test_an_unreadable_cv_is_marked_on_the_job_it_was_scored_for(db_session, monkeypatch):
+    """Not on the job it was first added for: the second job's list would show no reason."""
+    from app.modules.ai import tasks as ai_tasks
+
+    profile, _, _ = await talent_pool_case(db_session, UNREADABLE)
+    _, second = await a_job(db_session, **OTHER_ROLE)
+    await job_entries.put_on_job(db_session, profile, second.id)
+    await db_session.commit()
+    fake = FakeAI(GOOD)
+    use_ai(monkeypatch, fake)
+
+    await ai_tasks._score_talent_pool_profile_async(str(profile.id), str(second.id))
+
+    by_job = {e.job_id: e.ai_score_failure for e in await entries(db_session, profile)}
+    assert by_job == {profile.sourced_for_job_id: None, second.id: CV_UNREADABLE}
+    assert fake.calls == 0
+
+
 # The helper's rule
 
 
@@ -178,9 +198,73 @@ async def test_a_cv_on_no_job_has_no_entry(db_session):
     employer, _ = await a_job(db_session)
     profile = await make_talent_pool_profile(db_session, employer.id)
 
-    await job_entries.mirror(db_session, profile)
+    await job_entries.put_on_job(db_session, profile, None)
 
     assert await entries(db_session, profile) == []
+    assert profile.sourced_for_job_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_cv_put_on_a_second_job_is_on_both_each_with_its_own_score(db_session):
+    employer, first = await a_job(db_session)
+    _, second = await a_job(db_session, employer)
+    profile = await on_job(db_session, employer, first)
+    await job_entries.record_score(db_session, profile, first.id, {"ai_score": 40})
+    # Scored for the second job from Talent Matches before it joins it: that score stays.
+    await job_entries.record_score(db_session, profile, second.id, {"ai_score": 81})
+
+    await job_entries.put_on_job(db_session, profile, second.id, added_by=employer.id)
+
+    by_job = {e.job_id: (e.ai_score, e.in_pipeline) for e in await entries(db_session, profile)}
+    assert by_job == {first.id: (40, True), second.id: (81, True)}
+    assert profile.sourced_for_job_id == first.id  # still the job it was first added for
+    assert await job_entries.jobs_by_cv(db_session, [profile.id]) == {
+        profile.id: {first.id, second.id}
+    }
+
+
+@pytest.mark.asyncio
+async def test_without_a_job_a_status_change_works_only_for_a_cv_on_one_job(db_session):
+    employer, first = await a_job(db_session)
+    _, second = await a_job(db_session, employer)
+    profile = await on_job(db_session, employer, first)
+
+    changed = await service(db_session).update_status(profile.id, status("archived"), employer)
+    assert changed.status == "archived"
+
+    await job_entries.put_on_job(db_session, profile, second.id)
+    with pytest.raises(ValidationException):  # which of the two?
+        await service(db_session).update_status(profile.id, status("new"), employer)
+    by_job = {e.job_id: e.status for e in await entries(db_session, profile)}
+    assert by_job == {first.id: "archived", second.id: "new"}
+
+
+@pytest.mark.asyncio
+async def test_the_list_says_how_many_jobs_a_cv_is_on_to_its_company_only(db_session):
+    """"Remove from pool" takes it off all of them, so the screen asks first. Elevare's CV on
+    two companies' jobs: neither learns of the other."""
+    from tests.ai.test_scoring_failure import _submission
+
+    employer, first = await a_job(db_session)
+    _, second = await a_job(db_session, employer)
+    _, theirs = await a_job(db_session)
+    admin = make_admin()
+    db_session.add(admin)
+    await db_session.flush()
+    own = await on_job(db_session, employer, first)
+    elevares = await on_job(db_session, admin, theirs)
+    for profile in (own, elevares):
+        submission = await _submission(db_session, READABLE, CVParsingStatus.COMPLETED.value)
+        profile.parsed_submission_id = submission.id
+        await job_entries.put_on_job(db_session, profile, second.id)
+    pool = service(db_session)
+
+    seen = (await pool.list_profiles(None, None, second.id, None, 50, employer))["items"]
+    by_admin = (await pool.list_profiles(None, None, second.id, None, 50, admin))["items"]
+
+    assert {p.id: p.pipeline_job_count for p in seen} == {own.id: 2, elevares.id: None}
+    assert {p.sourced_for_job_id for p in seen} == {second.id}
+    assert {p.id: p.pipeline_job_count for p in by_admin} == {own.id: 2, elevares.id: 2}
 
 
 @pytest.mark.asyncio
@@ -191,7 +275,7 @@ async def test_putting_a_cv_on_a_job_again_keeps_its_score_status_and_who_added_
     entry.status, entry.in_pipeline, entry.ai_score = "shortlisted", False, 70
     await db_session.flush()
 
-    await job_entries.mirror(db_session, profile, added_by=None)
+    await job_entries.put_on_job(db_session, profile, job.id, added_by=None)
 
     [entry] = await entries(db_session, profile)
     assert (entry.status, entry.added_by, entry.in_pipeline, entry.ai_score) == (

@@ -372,56 +372,6 @@ async def _person_in_pipeline(db: AsyncSession, job_id: uuid.UUID, submission) -
     return found.scalar_one_or_none() is not None
 
 
-async def _add_to_pipeline(
-    db: AsyncSession, profile: TalentPoolProfiles, job
-) -> TalentPoolProfiles:
-    """Put a scored pool CV into the job's pipeline. A CV with no job joins it; a CV already
-    on another job's pipeline keeps it, and a copy is made for this job: a pool row is in one
-    job's pipeline at a time (``sourced_for_job_id``). The copy re-uses what
-    was read (no new read is paid for) and keeps the uploader, so who may open the CV does not
-    change."""
-    if profile.sourced_for_job_id is None:
-        profile.sourced_for_job_id = job.id
-        await db.flush()
-        return profile
-
-    src = profile.parsed_submission
-    copy_submission = ParsedCVSubmission(
-        # No uploader: nobody uploaded it again. With one, the copy would count against the
-        # company's monthly upload allowance and show twice on the uploader's CV list.
-        uploaded_by=None,
-        filename=src.filename,
-        r2_key=src.r2_key,
-        cv_text_hash=src.cv_text_hash,
-        contact_email=src.contact_email,
-        parse_status=src.parse_status,
-        parsed_data=src.parsed_data,
-        deterministic_data=src.deterministic_data,
-        llm_data=src.llm_data,
-        flag_reasons=src.flag_reasons,
-    )
-    db.add(copy_submission)
-    await db.flush()
-    copy = TalentPoolProfiles(
-        parsed_submission_id=copy_submission.id,
-        source=profile.source,
-        source_note="Shortlisted from the talent pool",
-        override_email=profile.override_email,
-        override_name=profile.override_name,
-        sourced_for_job_id=job.id,
-        added_by=profile.added_by,
-        organization_id=profile.organization_id,
-        status=TalentPoolStatus.NEW.value,
-        profile_embedding=profile.profile_embedding,
-        embedding_source_hash=profile.embedding_source_hash,
-        embedding_generated_at=profile.embedding_generated_at,
-        embedding_source_updated_at=profile.embedding_source_updated_at,
-    )
-    db.add(copy)
-    await db.flush()
-    return copy
-
-
 async def _next_pending(db: AsyncSession, run_id: uuid.UUID) -> JobShortlistResult | None:
     """The next CV of this run nobody is working on, locked until this transaction ends."""
     return (
@@ -493,8 +443,8 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
         result = await _next_pending(db, run_id)
         if result is None:
             break
-        # Fresh and locked: an upload, or another job's shortlist, may have put this CV on a
-        # job since the ranking, and two shortlists must not both claim a CV with no job.
+        # Fresh and locked: an upload may have put this CV on the job since the ranking, and
+        # another job's shortlist may be working on the same CV.
         profile = (
             await db.execute(
                 select(TalentPoolProfiles)
@@ -544,12 +494,12 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
             continue
 
         if reasoning.score >= CUTOFF:
-            added = await _add_to_pipeline(db, profile, job)
-            # Plan 5B: the CV's entry for this job (the CV itself or its copy), with its score.
-            await job_entries.mirror(db, added, added_by=started_by)
+            # The CV itself joins the job, whatever other jobs it is on (plan 16.5). Whose CV it
+            # is does not change, so neither does who may open it.
+            await job_entries.put_on_job(db, profile, job.id, added_by=started_by)
             await job_entries.record_score(
                 db,
-                added,
+                profile,
                 job.id,
                 {
                     "ai_score": reasoning.score,
@@ -563,7 +513,13 @@ async def process(db: AsyncSession, run_id: uuid.UUID, budget_seconds: float) ->
                 },
             )
             await _set(
-                db, result, run_id, ADDED, "added", score=reasoning.score, added_profile_id=added.id
+                db,
+                result,
+                run_id,
+                ADDED,
+                "added",
+                score=reasoning.score,
+                added_profile_id=profile.id,
             )
         else:
             await _set(db, result, run_id, BELOW_CUTOFF, "below_cutoff", score=reasoning.score)

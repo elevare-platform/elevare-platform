@@ -757,8 +757,9 @@ async def _process_attachment(
             await db.commit()  # ends the transaction and the lock
             return "deduplicated"
         if decision.action == "attach":
-            decision.existing.sourced_for_job_id = sourced_for_job_id
-            await job_entries.mirror(db, decision.existing, added_by=owner_id)
+            await job_entries.put_on_job(
+                db, decision.existing, sourced_for_job_id, added_by=owner_id
+            )
             await db.commit()
             return "deduplicated"
 
@@ -786,7 +787,7 @@ async def _process_attachment(
             )
             db.add(profile)
             await db.flush()
-            await job_entries.mirror(db, profile, added_by=owner_id)
+            await job_entries.put_on_job(db, profile, sourced_for_job_id, added_by=owner_id)
             await db.commit()
             from app.modules.ai.tasks import generate_talent_pool_embedding_task
 
@@ -814,7 +815,7 @@ async def _process_attachment(
         )
         db.add(new_profile)
         await db.flush()
-        await job_entries.mirror(db, new_profile, added_by=owner_id)
+        await job_entries.put_on_job(db, new_profile, sourced_for_job_id, added_by=owner_id)
         # Commit the submission and its profile together BEFORE the slow upload below: this
         # releases the lock and lets a second copy of the same CV (a manual upload, another
         # mailbox) find this one while it is still being stored and parsed.

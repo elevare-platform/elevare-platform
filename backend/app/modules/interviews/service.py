@@ -1471,7 +1471,7 @@ class InterviewService:
             )
             from app.modules.talent_pool import job_entries
 
-            await job_entries.mirror(self._db, profile, added_by=user.id)  # plan 5B
+            await job_entries.put_on_job(self._db, profile, job.id, added_by=user.id)  # plan 5B
             profile_id = profile.id
 
         await self._interview_list_repo.add(user.id, profile_id, job.id, None)

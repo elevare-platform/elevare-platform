@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.cv_pipeline.flags import flag_reasons as cv_flag_reasons
 from app.core.cv_pipeline.layer7_llm import CV_READ_FAILED_MESSAGE, CVReadFailed
 from app.core.cv_pipeline.usability import parsed_data_is_usable
+from app.core.exceptions import JobNotFoundError
 from app.core.quality_signals import (
     CV_UNREADABLE_PARSE,
     SCORE_NOT_SAVED,
@@ -146,11 +147,10 @@ async def _save_unscored(db, repo, row, reason: str, *, job_id=None) -> None:
 
     Saves no score and no hash, so nothing treats the row as already scored; a real
     score already on the row is left alone. For a pool CV, ``job_id`` is the job it was being
-    scored for (its own job when left out: a CV that cannot be read fails for every job); see
-    ``_save_pool_unscored``.
+    scored for, always given; see ``_save_pool_unscored``.
     """
     if isinstance(row, TalentPoolProfiles):
-        recorded = await _save_pool_unscored(db, row, reason, job_id or row.sourced_for_job_id)
+        recorded = await _save_pool_unscored(db, row, reason, job_id)
     else:
         fields = failure_fields(row, reason)
         if fields:
@@ -913,8 +913,8 @@ def score_talent_pool_profile_task(
 ) -> None:
     """Compute ai_score, strengths, weaknesses, and fit_summary for a Talent Pool profile.
 
-    job_id is optional — if not provided, falls back to profile.sourced_for_job_id.
-    Pass job_id explicitly when scoring retroactively from score_against_job.
+    Always pass job_id: a CV can be on several jobs. Left out (only by a task queued before
+    plan 16.5), it is the job the CV was first added for.
     """
     try:
         asyncio.run(
@@ -1020,6 +1020,26 @@ async def _score_talent_pool_profile_async(
                 )
                 return
 
+            # The job it is being scored for, known first: a CV can be on several jobs, so
+            # every result below, a failure too, must go to this one.
+            effective_job_id = (
+                uuid.UUID(job_id_str) if job_id_str else talent_pool.sourced_for_job_id
+            )
+            if not effective_job_id:
+                logger.info(
+                    "score_talent_pool_profile: No job context for profile %s. Skipping.",
+                    profile_id,
+                )
+                return
+            try:
+                job = await job_repo.get_by_id(effective_job_id)
+            except JobNotFoundError:
+                logger.warning(
+                    "score_talent_pool_profile: Job not found for talent pool profile %s. Skipping.",
+                    profile_id,
+                )
+                return
+
             # --- Load parsed CV data via the chain: TalentPool -> ParsedCVSubmission
             if not talent_pool.parsed_submission_id:
                 # Self-registered candidates who never went through the
@@ -1095,7 +1115,7 @@ async def _score_talent_pool_profile_async(
                             PARSING_MAX_RETRIES,
                         )
                         await _save_unscored(
-                            db, talent_pool_repo, talent_pool, SCORING_FAILED
+                            db, talent_pool_repo, talent_pool, SCORING_FAILED, job_id=job.id
                         )
                         return
                     logger.info(
@@ -1120,6 +1140,7 @@ async def _score_talent_pool_profile_async(
                             talent_pool_repo,
                             talent_pool,
                             _failed_parse_reason(submission),
+                            job_id=job.id,
                         )
                     return
 
@@ -1131,24 +1152,8 @@ async def _score_talent_pool_profile_async(
                     "score_talent_pool_profile: CV for profile %s is unreadable; not scoring",
                     profile_id,
                 )
-                await _save_unscored(db, talent_pool_repo, talent_pool, CV_UNREADABLE)
-                return
-
-            # Use explicitly passed job_id first, fall back to profile's sourced_for_job_id
-            effective_job_id = (
-                uuid.UUID(job_id_str) if job_id_str else talent_pool.sourced_for_job_id
-            )
-            if not effective_job_id:
-                logger.info(
-                    "score_talent_pool_profile: No job context for profile %s. Skipping.",
-                    profile_id,
-                )
-                return
-
-            job = await job_repo.get_by_id(effective_job_id)
-            if not job:
-                logger.warning(
-                    f"score_talent_pool_profile: Job not found for talent pool profile {profile_id}. Skipping."
+                await _save_unscored(
+                    db, talent_pool_repo, talent_pool, CV_UNREADABLE, job_id=job.id
                 )
                 return
 

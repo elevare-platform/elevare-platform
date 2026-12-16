@@ -16,6 +16,7 @@ from app.core.exceptions import JobNotFoundError, PlatformError
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import ParsedCVSubmission
 from app.modules.candidates.models import CandidateCvs
+from app.modules.talent_pool import job_entries
 from app.modules.talent_pool import service as pool_service
 from app.modules.talent_pool.dedupe import email_from_cv_text, normalise_email
 from app.modules.talent_pool.models import TalentPoolProfiles
@@ -117,6 +118,23 @@ async def test_a_different_file_with_the_same_email_is_the_same_person(db_sessio
     assert await count(db_session, ParsedCVSubmission, uploaded_by=owner.id) == 1
     stored = await db_session.get(ParsedCVSubmission, first.submission_id)
     assert stored.contact_email == email
+
+
+async def test_a_different_cv_of_the_person_for_another_job_is_kept_for_that_job(db_session, scoring):
+    """Ada sends one CV for the software job and another for the assistant job: each job keeps
+    the one sent for it (decision of 2026-12-13). The same file would have joined instead."""
+    owner = await employer(db_session)
+    software, assistant = await job_for(db_session, owner), await job_for(db_session, owner)
+    service, _ = pool(db_session)
+    email = an_email()
+
+    first = await add(service, owner, cv_of(email, "software"), job=software)
+    second = await add(service, owner, cv_of(email, "assistant"), job=assistant)
+
+    assert second.status == "queued"
+    assert second.profile.id != first.profile.id
+    assert await job_entries.job_ids(db_session, first.profile.id) == [software.id]
+    assert await job_entries.job_ids(db_session, second.profile.id) == [assistant.id]
 
 
 async def test_another_employers_cv_of_the_same_person_is_never_matched(db_session, scoring):

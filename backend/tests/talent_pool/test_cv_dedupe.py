@@ -2,10 +2,9 @@
 of showing a stranger's profile.
 
 The rule (see talent_pool/dedupe.py): only profiles the uploader can already see count; the same CV
-for the same job, or one with no job, is a duplicate; a CV already in the pool WITHOUT a job and
-uploaded again for one is attached to that job; the same CV for another job gets its own profile
-(a profile holds one score); an archived profile never counts; and it does not matter whether the
-earlier copy has finished parsing."""
+for the same job, or one with no job, is a duplicate; a CV already in the pool and uploaded again
+for a job it is not on joins that job, whatever other jobs it is on (plan 16.5); an archived
+profile never counts; and it does not matter whether the earlier copy has finished parsing."""
 
 import asyncio
 import hashlib
@@ -21,6 +20,7 @@ from app.modules.ai import cv_parsing_service as parsing_module
 from app.modules.ai.cv_parsing_service import CVParsingService, compute_cv_hash
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import ParsedCVSubmission
+from app.modules.talent_pool import job_entries
 from app.modules.talent_pool import service as pool_service
 from app.modules.talent_pool.dedupe import email_from_cv_text
 from app.modules.talent_pool.models import TalentPoolProfiles
@@ -215,7 +215,7 @@ async def test_a_cv_already_in_the_pool_with_no_job_joins_the_job_it_is_uploaded
     assert second.profile.id == first.profile.id
     assert second.profile.sourced_for_job_id == job.id
     assert await profiles_of(db_session, user) == 1
-    scoring.assert_called_once_with(str(first.profile.id))  # now scored against that job
+    scoring.assert_called_once_with(str(first.profile.id), str(job.id))
 
 
 @pytest.mark.asyncio
@@ -245,19 +245,38 @@ async def test_a_cv_already_for_a_job_uploaded_again_with_no_job_is_a_duplicate(
 
 
 @pytest.mark.asyncio
-async def test_the_same_cv_for_another_job_gets_its_own_profile(db_session, scoring):
-    """A profile holds ONE score, so sharing it between two jobs would stop it being ranked
-    in the second one."""
-    service, _ = pool(db_session)
+async def test_the_same_cv_for_another_job_joins_it_and_stays_on_the_first(db_session, scoring):
+    service, stub = pool(db_session)
     user = await employer(db_session)
     job_a, job_b = await job_for(db_session, user), await job_for(db_session, user)
 
     first = await add(service, user, CV, job_a)
     second = await add(service, user, CV, job_b)
+    again = await add(service, user, CV, job_b)
 
-    assert second.status == "queued"
-    assert second.profile.id != first.profile.id
-    assert {first.profile.sourced_for_job_id, second.profile.sourced_for_job_id} == {job_a.id, job_b.id}
+    assert (second.status, again.status) == ("attached", "duplicate")
+    assert second.profile.id == again.profile.id == first.profile.id
+    assert set(await job_entries.job_ids(db_session, first.profile.id)) == {job_a.id, job_b.id}
+    assert len(stub.dispatched) == 1  # read, and paid for, once
+    # Scored for each job, and the second time not for the first job again.
+    assert [call.args for call in scoring.call_args_list] == [
+        (str(first.profile.id), str(job_a.id)),
+        (str(first.profile.id), str(job_b.id)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_upload_for_a_second_job_answers_with_that_job(db_session, scoring):
+    service, _ = pool(db_session)
+    user = await employer(db_session)
+    job_a, job_b = await job_for(db_session, user), await job_for(db_session, user)
+    await add(service, user, CV, job_a)
+
+    [joined] = await service.submit_batch([(CV, "cv.pdf")], payload(job_b.id), user)
+    single = await service.submit(CV, "cv.pdf", payload(job_b.id), user)
+
+    assert (joined["status"], joined["linked_job_id"]) == ("attached", str(job_b.id))
+    assert single.already_in_pool and single.sourced_for_job_id == job_b.id
 
 
 @pytest.mark.asyncio
@@ -272,7 +291,7 @@ async def test_a_new_profile_is_scored_only_when_it_has_a_job_and_the_plan_allow
     scoring.assert_not_called()
     created = await add(service, user, OTHER_CV, job)
 
-    scoring.assert_called_once_with(str(created.profile.id))
+    scoring.assert_called_once_with(str(created.profile.id), str(job.id))
 
 
 # --- whose pool it is --------------------------------------------------------------------

@@ -22,8 +22,8 @@ from app.core.exceptions import (
 from app.modules.ai import tasks as ai_tasks
 from app.modules.ai.enums import CVParsingStatus
 from app.modules.ai.models import ParsedCVSubmission
+from app.modules.talent_pool import job_entries, shortlist
 from app.modules.talent_pool import service as pool_service
-from app.modules.talent_pool import shortlist
 from app.modules.talent_pool import tasks as pool_tasks
 from app.modules.talent_pool.models import (
     JobShortlistResult,
@@ -181,7 +181,7 @@ async def pipeline(db_session, job) -> list[TalentPoolProfiles]:
         (
             await db_session.execute(
                 select(TalentPoolProfiles)
-                .where(TalentPoolProfiles.sourced_for_job_id == job.id)
+                .where(job_entries.on_job(job.id))
                 .execution_options(populate_existing=True)
             )
         )
@@ -319,10 +319,11 @@ async def test_65_and_above_join_the_pipeline_and_the_rest_are_only_recorded(db_
     assert await pool_score(db_session, weak, job.id) is None
 
 
-async def test_a_cv_on_another_jobs_pipeline_is_copied_and_that_job_keeps_its_score(
+async def test_a_cv_on_another_jobs_pipeline_joins_this_one_and_that_job_keeps_its_score(
     db_session, axis, scores
 ):
-    owner, _ = await company(db_session)
+    """No copy is made (plan 16.5): one CV, on both jobs, with a score for each."""
+    owner, org = await company(db_session)
     other_job = await job_of(db_session, owner, (axis + 7) % DIMS)
     job = await job_of(db_session, owner, axis)
     there = await cv(db_session, owner, axis, 90, email="ada@gmail.com", job=other_job, ai_score=40)
@@ -331,23 +332,18 @@ async def test_a_cv_on_another_jobs_pipeline_is_copied_and_that_job_keeps_its_sc
     run = await run_all(db_session, job, owner)
 
     assert run.added == 1
-    [copy] = await pipeline(db_session, job)
-    assert copy.id != there.id and copy.added_by == owner.id
-    copy_entry = await pool_score(db_session, copy)
-    assert (copy_entry.ai_score, copy_entry.added_by, copy_entry.in_pipeline) == (
-        81,
-        owner.id,
-        True,
-    )
-    copied = await db_session.get(ParsedCVSubmission, copy.parsed_submission_id)
-    original = await db_session.get(ParsedCVSubmission, there.parsed_submission_id)
-    assert copied.id != original.id
-    assert (copied.parsed_data, copied.contact_email) == (original.parsed_data, "ada@gmail.com")
-    # Not an upload: it must not use the company's monthly upload allowance.
-    assert copied.uploaded_by is None
+    assert [p.id for p in await pipeline(db_session, job)] == [there.id]
+    assert [p.id for p in await pipeline(db_session, other_job)] == [there.id]
+    entry = await pool_score(db_session, there, job.id)
+    assert (entry.ai_score, entry.added_by, entry.in_pipeline) == (81, owner.id, True)
+    assert (await pool_score(db_session, there, other_job.id)).ai_score == 40
     await db_session.refresh(there)
     assert there.sourced_for_job_id == other_job.id
-    assert (await pool_score(db_session, there)).ai_score == 40
+    assert (there.added_by, there.organization_id) == (owner.id, org.id)  # still whose it was
+    added_as = await db_session.execute(
+        select(JobShortlistResult.added_profile_id).where(JobShortlistResult.run_id == run.id)
+    )
+    assert added_as.scalar_one() == there.id
 
 
 async def test_someone_who_applied_is_skipped_without_paying(db_session, axis, scores):
