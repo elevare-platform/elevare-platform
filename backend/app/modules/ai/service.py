@@ -561,6 +561,8 @@ class AnthropicCVExtractionService(AIService):
         data = result.parsed
         return LLMExtractionResult(
             model=model,
+            answered=True,
+            full_name=data.full_name,
             skills=data.skills,
             years_experience=data.years_experience,
             current_title=data.current_title,

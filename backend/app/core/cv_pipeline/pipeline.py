@@ -138,12 +138,12 @@ async def run_extraction_pipeline(
     # Layer 6 — NLP extraction
     nlp_result = extract_nlp(text_result.text, sections, nlp)
 
-    # Layer 7 - LLM extraction (async)
+    # Layer 7 - LLM extraction (async). The name layer 6 guessed is left out: it is often
+    # wrong, and the model is told not to repeat what is listed here.
     already_extracted = {
         "email": deterministic.email,
         "phone": deterministic.phone,
         "linkedin_url": deterministic.linkedin_url,
-        "full_name": nlp_result.full_name,
         "taxonomy_skills": taxonomy.matched_skills,
         "organizations": nlp_result.organisations,
         "job_titles": nlp_result.job_titles,

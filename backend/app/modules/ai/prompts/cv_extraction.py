@@ -35,6 +35,12 @@ Rules:
 Fields already extracted by deterministic and NLP layers will be provided.
 Do not repeat those fields. Focus only on information not already extracted.
 
+For full_name:
+- The name of the person the CV is about, as written in the CV, wherever it appears.
+- Only the name: no job title, degree, honorific, address, company or heading.
+- Never a referee's, employer's or school's name.
+- Never worked out from an email address. If the CV does not state the name, return null.
+
 For work history:
 - Preserve company names exactly.
 - Preserve job titles exactly.

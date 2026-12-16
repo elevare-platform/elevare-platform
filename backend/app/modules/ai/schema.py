@@ -246,6 +246,7 @@ class CVExtractionOutput(BaseModel):
     omitted key), which is what lets the API enforce the shape.
     """
 
+    full_name: str | None
     skills: list[str]
     years_experience: int | None
     current_title: str | None

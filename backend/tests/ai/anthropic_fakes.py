@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 # A complete, valid extraction answer where nothing was found. Every key is
 # present because the API enforces the shape; a missing fact is null or [].
 NOTHING_FOUND = {
+    "full_name": None,
     "skills": [],
     "years_experience": None,
     "current_title": None,

@@ -19,6 +19,7 @@ from app.core.cv_pipeline.layer5_taxonomy import TaxonomyMatchResult
 from app.core.cv_pipeline.layer6_nlp import NLPExtractionResult
 from app.core.cv_pipeline.layer7_llm import LLMExtractionResult
 from app.core.cv_pipeline.models import CVExtractionResult, EducationEntry, WorkEntry
+from app.core.cv_pipeline.person_name import clean_name, is_written_in
 from app.core.cv_pipeline.usability import (
     education_entry_is_empty,
     has_usable_content,
@@ -105,6 +106,24 @@ def _validate_fields(
     return email, phone, years_experience, skills, confidence
 
 
+def _candidate_name(
+    nlp_result: NLPExtractionResult, llm_result: LLMExtractionResult, cv_text: str
+) -> tuple[str | None, str]:
+    """The candidate's name and how sure it is; None when the CV gives none. Never a job title.
+
+    The model that read the whole CV is believed, also when it says there is no name. Layer 6's
+    guess is used only when no usable reply came back, and then needs a first name and a surname.
+    """
+    titles = (llm_result.current_title, *(job.get("title") for job in llm_result.work_history))
+    if llm_result.answered:
+        name = clean_name(llm_result.full_name, not_these=titles)
+        return (name, "high") if name and is_written_in(name, cv_text) else (None, "not_found")
+    name = clean_name(nlp_result.full_name, not_these=titles)
+    if name and len(name.split()) > 1:
+        return name, nlp_result.field_confidence.get("full_name", "not_found")
+    return None, "not_found"
+
+
 def merge_and_score(
     deterministic: DeterministicExtractionResult,
     taxonomy: TaxonomyMatchResult,
@@ -114,12 +133,13 @@ def merge_and_score(
     lang_result: LanguageDetectionResult,
 ) -> CVExtractionResult:
     """Merge all extraction layer outputs into a final CVExtractionResult."""
-    # Build merged field_confidence
+    full_name, name_confidence = _candidate_name(nlp_result, llm_result, text_result.text or "")
 
+    # Build merged field_confidence
     field_confidence = {
         "email": deterministic.field_confidence.get("email", "not_found"),
         "phone": deterministic.field_confidence.get("phone", "not_found"),
-        "full_name": nlp_result.field_confidence.get("full_name", "not_found"),
+        "full_name": name_confidence,
         "skills": taxonomy.field_confidence.get("skills", "not_found"),
         "work_history": llm_result.field_confidence.get("work_history", "low"),
         "education": llm_result.field_confidence.get("education", "low"),
@@ -179,9 +199,6 @@ def merge_and_score(
     # Cap confidence for non-English CVs
     if not lang_result.is_english:
         overall_confidence = min(overall_confidence, 0.5)
-
-    # Name: Prefer spaCy, fallback to llm
-    full_name = nlp_result.full_name or llm_result.current_title
 
     # Is there anything here to judge a candidate on? (After dropping empty
     # entries, at least one job, education entry or skill.)

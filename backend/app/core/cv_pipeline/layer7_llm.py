@@ -29,6 +29,9 @@ class LLMExtractionResult:
     """Structured output from the LLM CV extraction step."""
 
     model: str = ""
+    # True when a usable reply came back, so a missing name means "the CV has none", not "not read".
+    answered: bool = False
+    full_name: str | None = None
     skills: list[str] = field(default_factory=list)
     years_experience: int | None = None
     current_title: str | None = None
