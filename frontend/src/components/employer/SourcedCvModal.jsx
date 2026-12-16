@@ -126,7 +126,7 @@ export default function SourcedCvModal({ profileId, jobId, hasInterviewBrief, on
                     {/* A CV's name is often misread, so it can be corrected here */}
                     <CandidateNameEditor
                       profileId={profileId}
-                      name={profile.candidate_name ?? profile.candidate_email}
+                      name={profile.candidate_name}
                       overridden={Boolean(profile.name_overridden)}
                       onSaved={(saved) =>
                         setProfile((current) => ({

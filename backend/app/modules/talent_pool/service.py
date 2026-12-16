@@ -596,6 +596,9 @@ class TalentPoolService:
             if profile.candidate_profile_id is not None:
                 resp.ownership = "self_registered"
                 resp.has_cv_access = True
+                if not (is_owner or is_admin):
+                    resp.candidate_email = None  # theirs to give, as for Elevare's CVs below
+                    resp.source_note = None
             elif is_owner:
                 resp.ownership = "own_sourced"
                 resp.has_cv_access = True
@@ -604,6 +607,9 @@ class TalentPoolService:
                 resp.has_cv_access = True
             else:
                 resp.ownership = "admin_sourced"
+                # Elevare's own note. For a CV from the mailbox it holds the sender's email,
+                # which is usually the candidate's.
+                resp.source_note = None
                 resp.has_cv_access = await intro_repo.has_accepted_introduction(
                     employer_id=current_user.id,
                     talent_pool_profile_id=profile.id,
@@ -693,6 +699,8 @@ class TalentPoolService:
 
         response = TalentPoolProfileResponse.model_validate(profile)
         response = await self._enrich(profile, response)
+        if not self._may_read_note(current_user, profile):
+            response.source_note = None
 
         response.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
 
@@ -837,6 +845,12 @@ class TalentPoolService:
             return True
         return owns_pool_cv(current_user, profile)
 
+    @staticmethod
+    def _may_read_note(current_user: User, profile) -> bool:
+        """``source_note`` is for whoever added the CV and Elevare: a mailbox import writes the
+        sender's email in it."""
+        return current_user.role == UserRole.ADMIN.value or owns_pool_cv(current_user, profile)
+
     async def update_status(
         self,
         profile_id: uuid.UUID,
@@ -898,6 +912,8 @@ class TalentPoolService:
             await self._send_shortlisted_email(profile)
 
         response = TalentPoolProfileResponse.model_validate(profile)
+        if not self._may_read_note(current_user, profile):
+            response.source_note = None
         response.removed_from_pool = profile.status == TalentPoolStatus.ARCHIVED.value
         return job_entries.show_for_job(response, profile, entry)
 

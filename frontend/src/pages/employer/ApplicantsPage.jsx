@@ -781,7 +781,7 @@ function TalentPoolProfilePanel({ profile, onClose, onRescore }) {
             </div>
             <div>
               <p className="font-semibold text-text text-base">
-                {profile.candidate_name ?? profile.candidate_email ?? 'Unnamed Candidate'}
+                {profile.candidate_name ?? 'Unnamed Candidate'}
               </p>
               {profile.candidate_current_title && (
                 <p className="text-sm text-text-muted mt-0.5">{profile.candidate_current_title}</p>
@@ -1000,12 +1000,12 @@ function PipelineTab({
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="flex items-center gap-2 text-sm font-semibold text-text">
-                    <span className="truncate">{p.candidate_name ?? p.candidate_email ?? 'Unnamed Candidate'}</span>
+                    <span className="truncate">{p.candidate_name ?? 'Unnamed Candidate'}</span>
                     {p.is_new && <NewBadge />}
                     {p.also_applied && <SamePersonBadge>Also applied for this job</SamePersonBadge>}
                   </p>
                   <p className="text-xs text-text-muted truncate">
-                    {[p.candidate_current_title, p.candidate_email].filter(Boolean).join(' · ') || 'No details yet'}
+                    {p.candidate_current_title || 'No details yet'}
                   </p>
                   <AgeLabel profile={p} />
                 </div>

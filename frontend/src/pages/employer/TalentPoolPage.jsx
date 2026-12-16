@@ -77,6 +77,10 @@ const SOURCE_ICONS = {
   email: '📧', gmail_import: '📨', zoho_import: '📩', referral: '🤝', linkedin: '💼', other: '📎',
 }
 
+// The note typed when the CV was added. A mailbox import writes the sender's email there instead,
+// and an email is never shown in the list.
+const noteToShow = (profile) => (profile.source_note?.includes('@') ? null : profile.source_note)
+
 const SOURCE_LABELS = {
   email: 'Email', gmail_import: 'Gmail', zoho_import: 'Zoho', referral: 'Referral', linkedin: 'LinkedIn', other: 'Other',
 }
@@ -526,7 +530,8 @@ function CandidateCard({ profile, rank, isAdmin, onPromote, onStatusChange, onSe
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <p className="font-semibold text-text text-sm break-words">
-              {profile.candidate_name ?? profile.candidate_email ?? `Unidentified · ${profile.id.slice(0, 8)}`}
+              {/* Never the email instead of a missing name: it would let anyone contact them */}
+              {profile.candidate_name ?? `Unidentified · ${profile.id.slice(0, 8)}`}
             </p>
             {profile.is_new && <NewBadge />}
             {profile.also_applied && <SamePersonBadge>Also applied for this job</SamePersonBadge>}
@@ -535,9 +540,9 @@ function CandidateCard({ profile, rank, isAdmin, onPromote, onStatusChange, onSe
             </span>
           </div>
           <p className="text-xs text-text-muted mt-0.5">
-            {[profile.candidate_current_title, profile.candidate_email].filter(Boolean).join(' · ') ||
-              (profile.source_note
-                ? profile.source_note.replace(/(Gmail|Zoho) import-  /, '').replace(/ · message .+$/, '')
+            {profile.candidate_current_title ||
+              (noteToShow(profile)
+                ? noteToShow(profile)
                 : `Added ${new Date(profile.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`)
             }
           </p>
@@ -668,7 +673,7 @@ function PipelineRow({ profile, isAdmin, onPromote, onInPoolChange, onSeen }) {
         <div className="flex-1 min-w-0">
           <p className="text-sm font-medium text-text break-words sm:truncate flex items-center gap-2">
             <span className="min-w-0 sm:truncate">
-              {profile.candidate_name ?? profile.candidate_email ?? `Unidentified · ${profile.id.slice(0, 8)}`}
+              {profile.candidate_name ?? `Unidentified · ${profile.id.slice(0, 8)}`}
             </span>
             {profile.is_new && <NewBadge />}
           </p>
@@ -676,8 +681,8 @@ function PipelineRow({ profile, isAdmin, onPromote, onInPoolChange, onSeen }) {
             <span>{SOURCE_ICONS[profile.source] ?? '📎'}</span>
             <span className="capitalize">{SOURCE_LABELS[profile.source] ?? profile.source}</span>
             {profile.candidate_current_title && <><span className="text-border">·</span><span>{profile.candidate_current_title}</span></>}
-            {!profile.candidate_current_title && profile.source_note && (
-              <><span className="text-border">·</span><span className="truncate max-w-[140px]">{profile.source_note.replace(/(Gmail|Zoho) import-  /, '').replace(/ · message .+$/, '')}</span></>
+            {!profile.candidate_current_title && noteToShow(profile) && (
+              <><span className="text-border">·</span><span className="truncate max-w-[140px]">{noteToShow(profile)}</span></>
             )}
           </p>
           <AgeLabel profile={profile} />

@@ -81,6 +81,24 @@ describe('ApplicantsPage, Talent Pipeline tab', () => {
     expect(screen.getByText('Showing 1 of 1')).toBeInTheDocument()
   })
 
+  it('never shows an email, also not in place of a missing name', async () => {
+    api.get.mockImplementation(async (url) => {
+      if (url !== POOL_URL) return { data: { items: [] } }
+      return {
+        data: {
+          items: [profile('a', { candidate_current_title: 'Accountant' }), profile('b', { candidate_name: null })],
+          next_cursor: null,
+          total: 2,
+        },
+      }
+    })
+    renderPipelineTab()
+
+    expect(await screen.findByText('Unnamed Candidate')).toBeInTheDocument()
+    expect(screen.getByText('Accountant')).toBeInTheDocument()
+    expect(screen.queryByText(/@example\.com/)).not.toBeInTheDocument()
+  })
+
   it('sends min_score from the 55+ chip and added_within_days from the date filter', async () => {
     renderPipelineTab()
     await screen.findByText('Candidate a')

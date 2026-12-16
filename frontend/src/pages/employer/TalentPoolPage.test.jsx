@@ -376,6 +376,24 @@ describe('TalentPoolPage, status per job and removing from the pool', () => {
     expect(screen.queryByDisplayValue('Move to…')).not.toBeInTheDocument()
   })
 
+  it('never shows an email, also not in place of a missing name, with or without a job', async () => {
+    const nameless = { ...OWN, candidate_name: null, candidate_email: 'ola@example.com', source_note: 'Zoho import — ola@example.com · message 1' }
+    api.get.mockImplementation(async (url) => {
+      if (url === '/api/v1/jobs/mine') return { data: { items: [{ id: 'job-1', title: 'Payroll job' }] } }
+      if (url === LIST_URL) return { data: { items: [nameless], next_cursor: null, total: 1 } }
+      return { data: { items: [], next_cursor: null } }
+    })
+    render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
+    expect(await screen.findByText('Unidentified · p-own')).toBeInTheDocument()
+    expect(screen.queryByText(/ola@example\.com/)).not.toBeInTheDocument()
+
+    await screen.findByRole('option', { name: 'Payroll job' })
+    fireEvent.change(screen.getByDisplayValue(/pipeline view/i), { target: { value: 'job-1' } })
+    await waitFor(() => expect(lastListParams().job_id).toBe('job-1'))
+    expect(await screen.findByText('Unidentified · p-own')).toBeInTheDocument()
+    expect(screen.queryByText(/ola@example\.com/)).not.toBeInTheDocument()
+  })
+
   it('shows Remove from pool without needing the mouse over the row', async () => {
     render(<MemoryRouter><TalentPoolPage /></MemoryRouter>)
     await screen.findByText('Own Ola')
