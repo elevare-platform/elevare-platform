@@ -389,7 +389,9 @@ class TalentPoolService:
         found = await dedupe.find_in_scope(
             self._db, cv_hash, current_user.id, is_admin, email=email, owner_org_id=company_id
         )
-        decision = dedupe.decide(found, job_id, current_user.id, company_id)
+        decision = dedupe.decide(
+            found, job_id, current_user.id, company_id, owner_is_admin=is_admin
+        )
 
         if decision.action == "duplicate":
             await self._db.commit()  # nothing changed; this ends the transaction and the lock

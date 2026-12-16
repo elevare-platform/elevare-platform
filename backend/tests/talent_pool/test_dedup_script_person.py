@@ -28,8 +28,8 @@ FRESH = {"populate_existing": True}  # the script changes rows with plain SQL
 
 def test_different_cvs_of_the_same_person_are_never_merged():
     """Ada's March and July CVs for the same job: both stay; the pipeline shows the newest."""
-    march = profile(cv_text_hash="cv-a", contact_email="ada@gmail.com", sourced_for_job_id="job-1")
-    july = profile(cv_text_hash="cv-b", contact_email="ada@gmail.com", sourced_for_job_id="job-1")
+    march = profile(cv_text_hash="cv-a", contact_email="ada@gmail.com", jobs=["job-1"])
+    july = profile(cv_text_hash="cv-b", contact_email="ada@gmail.com", jobs=["job-1"])
 
     assert script.plan_merges([march, july], Counter(), EMPTY) == []
 

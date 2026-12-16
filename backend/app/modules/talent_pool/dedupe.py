@@ -13,8 +13,8 @@ The rule, in short:
   * The same CV for the same job (or both without a job) is a duplicate.
   * A CV with no job, when it is already in the pool for a job, is a duplicate too.
   * A CV already in the pool, uploaded again for a job it is not on, joins that job (it is not
-    copied) when it is the uploader's own profile: one CV can be on several jobs, with a score and
-    a status for each (plan 16.5).
+    copied) when it is the uploader's own profile, or both are Elevare's, whichever admin added
+    it: one CV can be on several jobs, with a score and a status for each (plan 16.5).
   * A DIFFERENT CV of the same person for another job gets its own profile: each job keeps the CV
     that was sent for it. (When the person's earlier CV is on no job yet, that one joins instead.)
   * An archived profile never counts: uploading the CV again is a request to add it again.
@@ -255,10 +255,15 @@ def decide(
     job_id: uuid.UUID | None,
     owner_id: uuid.UUID,
     owner_org_id: uuid.UUID | None = None,
+    owner_is_admin: bool = False,
 ) -> Decision:
     """What to do with an upload for ``job_id``, given the profiles already in the pool. Of the
     profiles the uploader's company owns, the same CV joins the job whatever other jobs it is
-    on; another CV of the person joins only when it is on no job."""
+    on; another CV of the person joins only when it is on no job.
+
+    Elevare's CVs are one pool: for an admin, the same CV added by another admin joins too. A
+    different CV of the person added by another admin does not, so the newer file just uploaded
+    is kept."""
     if job_id is None:
         if not candidates:
             return Decision("create")
@@ -269,8 +274,12 @@ def decide(
         if job_id in found.jobs:
             return Decision("duplicate", found.profile)
     ours = [f for f in candidates if _company_owns(f.profile, owner_id, owner_org_id)]
+    # ``find_in_scope`` gives an admin only what admins added; one stamped with a company (its
+    # uploader became an admin later) is still that company's.
+    elevares = [f for f in candidates if owner_is_admin and f.profile.organization_id is None]
     for joins in (
         [f for f in ours if f.same_file],
+        [f for f in elevares if f.same_file],
         [f for f in ours if not f.jobs],
     ):
         if joins:

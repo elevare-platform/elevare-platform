@@ -26,12 +26,15 @@ def profile(**overrides) -> dict:
     """A profile row as the script reads it."""
     row = {
         "id": uuid.uuid4(),
-        "added_by": "owner-1",
-        "sourced_for_job_id": None,
+        "pool": "company 1",
+        "jobs": [],
         "status": "new",
         "created_at": NOW,
         "candidate_profile_id": None,
         "promoted_application_id": None,
+        "override_name": None,
+        "override_email": None,
+        "parse_status": "completed",
         "ai_score": None,
         "cv_text_hash": "cv-1",
     }
@@ -46,38 +49,28 @@ def plan(*profiles, children=None):
 # --- what counts as a duplicate -----------------------------------------------------------
 
 
-def test_the_same_cv_for_the_same_job_is_one_set():
-    a, b = profile(sourced_for_job_id="job-1"), profile(sourced_for_job_id="job-1")
+@pytest.mark.parametrize(
+    ("jobs", "where"),
+    [
+        ([["job-1"], ["job-1"]], "2 copies, on 1 job"),
+        ([[], []], "2 copies, on no job"),
+        ([["job-1"], []], "2 copies, on 1 job"),
+        ([["job-1"], ["job-2"], []], "3 copies, on 2 jobs"),
+    ],
+)
+def test_the_same_cv_in_one_pool_is_one_set_whatever_jobs_the_copies_are_on(jobs, where):
+    """One CV can be on several jobs (plan 16.5), so a copy for each job is no longer needed."""
+    copies = [profile(jobs=on) for on in jobs]
 
-    [merge] = plan(a, b)
+    [merge] = plan(*copies)
 
-    assert {merge.keeper["id"], merge.losers[0]["id"]} == {a["id"], b["id"]}
-    assert merge.skip is None and "same job" in merge.reason
-
-
-def test_the_same_cv_with_no_job_twice_is_one_set():
-    [merge] = plan(profile(), profile())
-
-    assert "no job" in merge.reason
-
-
-def test_a_copy_with_no_job_is_merged_into_the_one_profile_for_a_job():
-    with_job, without = profile(sourced_for_job_id="job-1"), profile()
-
-    [merge] = plan(with_job, without)
-
-    assert merge.keeper["id"] == with_job["id"]  # whichever is older or better ranked
-    assert [loser["id"] for loser in merge.losers] == [without["id"]]
+    assert set(merge.ids) == {copy["id"] for copy in copies}
+    assert merge.skip is None and merge.reason == where
 
 
-def test_two_different_jobs_are_kept_apart_and_the_copy_with_no_job_is_left_alone():
-    """A profile holds one score, so one per job is right; with two jobs it is unclear which
-    one the copy with no job belongs to."""
-    assert plan(profile(sourced_for_job_id="job-1"), profile(sourced_for_job_id="job-2"), profile()) == []
-
-
-def test_two_people_with_the_same_cv_are_never_merged():
-    assert plan(profile(added_by="owner-1"), profile(added_by="owner-2")) == []
+def test_the_same_cv_in_two_pools_is_never_merged():
+    """A company's private CVs stay private, from other companies and from Elevare's pool."""
+    assert plan(profile(), profile(pool="company 2"), profile(pool=script.ELEVARE)) == []
 
 
 def test_different_cvs_are_not_merged():
@@ -129,12 +122,41 @@ def test_two_profiles_of_self_registered_candidates_are_left_for_a_person():
     assert merge.skip
 
 
-def test_a_copy_with_no_job_that_is_tied_to_a_candidate_is_not_merged_away():
+def test_a_profile_tied_to_an_application_and_one_tied_to_a_candidate_are_left_for_a_person():
     [merge] = plan(
-        profile(sourced_for_job_id="job-1"), profile(candidate_profile_id=uuid.uuid4())
+        profile(promoted_application_id=uuid.uuid4()), profile(candidate_profile_id=uuid.uuid4())
     )
 
     assert merge.skip and "bound" in merge.skip
+
+
+def test_an_invited_candidate_is_kept_so_the_invite_is_not_lost():
+    invited = profile(status="promoted_pending", created_at=NOW + timedelta(days=5))
+
+    [merge] = plan(profile(ai_score=90), invited)
+
+    assert merge.keeper["id"] == invited["id"]
+
+
+def test_a_copy_that_was_read_is_kept_over_one_that_was_not():
+    read = profile(created_at=NOW + timedelta(days=5))
+
+    assert plan(profile(parse_status="failed"), read)[0].keeper["id"] == read["id"]
+
+
+def test_one_that_must_be_kept_but_could_not_be_read_is_left_for_a_person():
+    [merge] = plan(profile(), profile(promoted_application_id=uuid.uuid4(), parse_status="failed"))
+
+    assert merge.skip and "could not be read" in merge.skip
+
+
+@pytest.mark.parametrize("column", ["override_name", "override_email"])
+def test_different_corrections_typed_in_on_two_copies_are_left_for_a_person(column):
+    [merge] = plan(profile(**{column: "Ada Obi"}), profile(**{column: "Ada Eze"}))
+    assert merge.skip and "typed in" in merge.skip
+
+    [same] = plan(profile(**{column: "Ada Obi"}), profile(**{column: "ada obi "}), profile())
+    assert same.skip is None
 
 
 # --- the merge itself (real database) -------------------------------------------------------
@@ -240,14 +262,14 @@ async def test_two_copies_with_an_interview_for_the_same_job_are_left_for_a_pers
     await make_interview(db_session, job.id, keeper.id)
     await make_interview(db_session, job.id, loser.id)
 
-    assert await script.interview_conflict(db_session, keeper.id, loser.id) is True
+    assert await script.interview_conflict(db_session, [keeper.id, loser.id]) is True
 
 
 @pytest.mark.asyncio
 async def test_an_interview_on_the_copy_alone_moves_over(db_session):
     _, job, keeper, loser = await make_pair(db_session)
     interview = await make_interview(db_session, job.id, loser.id)
-    assert await script.interview_conflict(db_session, keeper.id, loser.id) is False
+    assert await script.interview_conflict(db_session, [keeper.id, loser.id]) is False
     merge = script.Merge(as_row(keeper), [as_row(loser)], "test")
 
     await script.merge_one(db_session, merge)
